@@ -1,0 +1,154 @@
+VocationCard < Panel
+  width: 176
+  height: 330
+  background-color: #2a2622
+  border-width: 1
+  border-color: #6b5a3e
+  margin-right: 8
+
+  Label
+    id: title
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-top: 8
+    text-align: center
+    color: #e8c87a
+    font: verdana-11px-rounded
+
+  Label
+    id: role
+    anchors.top: prev.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-top: 10
+    text-align: center
+    text-auto-resize: true
+    text-wrap: true
+    color: #ffffff
+
+  Label
+    id: skills
+    anchors.top: prev.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-top: 8
+    margin-left: 6
+    margin-right: 6
+    text-align: center
+    text-auto-resize: true
+    text-wrap: true
+    color: #b9b0a0
+
+  Button
+    id: selectButton
+    anchors.bottom: parent.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin: 10
+    height: 22
+
+MainWindow
+  id: vocationWindow
+  !text: tr('Choose your vocation')
+  size: 964 430
+  @onEscape: hide()
+
+  Label
+    id: goal
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    text-align: center
+    color: #e8c87a
+    !text: tr('Your goal: Reach level 8 and head for the main continent.')
+
+  Panel
+    id: cards
+    anchors.top: prev.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-top: 12
+    height: 340
+    layout:
+      type: horizontalBox
+
+    VocationCard
+      id: knight
+      Label
+        id: title
+        !text: tr('Knight')
+      Label
+        id: role
+        !text: tr('Resilient Melee Fighter')
+      Label
+        id: skills
+        !text: tr('Sword, Axe and Club')
+      Button
+        id: selectButton
+        !text: tr('Select Knight')
+        @onClick: selectVocation(RubinotVocation.knight)
+
+    VocationCard
+      id: sorcerer
+      Label
+        id: title
+        !text: tr('Sorcerer')
+      Label
+        id: role
+        !text: tr('Destructive Magic User')
+      Label
+        id: skills
+        !text: tr('Fire, Energy and Death Magic')
+      Button
+        id: selectButton
+        !text: tr('Select Sorcerer')
+        @onClick: selectVocation(RubinotVocation.sorcerer)
+
+    VocationCard
+      id: druid
+      Label
+        id: title
+        !text: tr('Druid')
+      Label
+        id: role
+        !text: tr('Supportive Magic User')
+      Label
+        id: skills
+        !text: tr('Ice, Earth and Healing Magic')
+      Button
+        id: selectButton
+        !text: tr('Select Druid')
+        @onClick: selectVocation(RubinotVocation.druid)
+
+    VocationCard
+      id: paladin
+      Label
+        id: title
+        !text: tr('Paladin')
+      Label
+        id: role
+        !text: tr('Ranged All-Rounder')
+      Label
+        id: skills
+        !text: tr('Bows, Crossbows and Holy Magic')
+      Button
+        id: selectButton
+        !text: tr('Select Paladin')
+        @onClick: selectVocation(RubinotVocation.paladin)
+
+    VocationCard
+      id: monk
+      Label
+        id: title
+        !text: tr('Monk')
+      Label
+        id: role
+        !text: tr('Melee All-Rounder')
+      Label
+        id: skills
+        !text: tr('Fist Fighting and Healing Magic')
+      Button
+        id: selectButton
+        !text: tr('Select Monk')
+        @onClick: selectVocation(RubinotVocation.monk)

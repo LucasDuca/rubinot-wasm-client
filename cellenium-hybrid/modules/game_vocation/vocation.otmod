@@ -1,0 +1,8 @@
+Module
+  name: game_vocation
+  description: RubinOT vocation selection window (opened by 0xDC sub-id 2)
+  author: port
+  sandboxed: true
+  scripts: [ vocation ]
+  @onLoad: init()
+  @onUnload: terminate()

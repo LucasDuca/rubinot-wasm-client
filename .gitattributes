@@ -1,0 +1,15 @@
+# Normalize source code before commits
+*.lua eol=lf 
+*.txt eol=lf 
+*.ot* eol=lf 
+*.cpp eol=lf 
+*.h   eol=lf 
+
+# BINARIOS -- nunca converter fim de linha.
+# O git tratava .otmm como texto e avisava "CRLF will be replaced by LF": isso
+# troca bytes 0D0A por 0A dentro do arquivo e CORROMPE o minimapa no checkout.
+# O mesmo vale para os assets do client.
+*.otmm binary
+*.spr  binary
+*.dat  binary
+*.otfi binary

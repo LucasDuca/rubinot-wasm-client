@@ -1,0 +1,8 @@
+Module
+  name: game_sidebuttons
+  description: side buttons compat shim (delega ao client_topmenu)
+  author: cellenium
+  sandboxed: false
+  scripts: [ sidebuttons ]
+  @onLoad: init()
+  @onUnload: terminate()

@@ -1,0 +1,6 @@
+Module
+  name: game_farmctl
+  sandboxed: false
+  scripts: [ farmctl ]
+  @onLoad: init()
+  @onUnload: terminate()

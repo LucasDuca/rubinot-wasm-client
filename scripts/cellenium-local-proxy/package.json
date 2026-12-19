@@ -1,0 +1,10 @@
+{
+  "name": "cellenium-local-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local dev server for the RubinOT/Cellenium WASM overlay: serves the built client, proxies the HTTP login POST to the real RubinOT login servers (bypassing CORS), and bridges the game WebSocket to a real TCP connection.",
+  "main": "cellenium-local-proxy.js",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

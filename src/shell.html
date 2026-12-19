@@ -1,0 +1,1055 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>OtclientDC</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0a0a0a; color: #eee;
+               font-family: system-ui, sans-serif; height: 100%; overflow: hidden; }
+  /* Centraliza o canvas caso o client escolha um tamanho menor que a janela --
+     antes ele encostava no canto e "comecava fora de quadro". */
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+          overflow: hidden; }
+  #canvas { background: #000; display: block; outline: none;
+            image-rendering: pixelated; image-rendering: -moz-crisp-edges; }
+  #canvas:focus { outline: none; }
+  #overlay { position: fixed; inset: 0; display: flex; flex-direction: column;
+             align-items: center; justify-content: center; gap: 16px;
+             background: rgba(10,10,10,0.95); z-index: 10; }
+  #overlay.hidden { display: none; }
+  #status { font-size: 14px; opacity: 0.85; max-width: 80%; text-align: center; }
+  #progress { width: 320px; height: 6px; background: #222; border-radius: 3px; overflow: hidden; }
+  #bar { width: 0; height: 100%; background: #4a9; transition: width .15s; }
+  #start { padding: 12px 24px; font-size: 16px; background: #2a6; color: #fff;
+           border: 0; border-radius: 4px; cursor: pointer; }
+  #start:disabled { background: #555; cursor: default; }
+  #toolbar { position: fixed; top: 8px; right: 8px; display: flex; gap: 8px; z-index: 5; opacity: 0.6; }
+  #toolbar:hover { opacity: 1; }
+  #toolbar button { padding: 6px 10px; font-size: 12px; background: #222; color: #ccc;
+                    border: 1px solid #444; border-radius: 3px; cursor: pointer; }
+  #log { position: fixed; bottom: 0; left: 0; right: 0; max-height: 160px; overflow: auto;
+         background: rgba(0,0,0,0.7); font-family: monospace; font-size: 11px; padding: 4px 8px;
+         display: none; }
+  #log.show { display: block; }
+  .err { color: #f66; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas></div>
+
+<div id="overlay">
+  <div id="status">Loading…</div>
+  <div id="progress"><div id="bar"></div></div>
+</div>
+
+<div id="toolbar">
+  <button onclick="document.getElementById('canvas').requestFullscreen()">Fullscreen</button>
+  <button onclick="document.getElementById('log').classList.toggle('show')">Console</button>
+  <!-- Ctrl+T do client_terminal e interceptado pelo navegador (abre aba nova)
+       antes de chegar no canvas -- so existe atalho de teclado no client
+       nativo, nao no browser. Este botao chama Lua direto via a ponte
+       wasmRunLua (Module.ccall), sem depender de nenhuma tecla. -->
+  <button onclick="try { Module.ccall('wasmRunLua', null, ['string'], ['modules.client_terminal.toggle()']) } catch (e) { alert('Terminal indisponivel ainda (client carregando?): ' + e) }">Terminal</button>
+</div>
+<div id="log"></div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const setStatus = (s) => $('status').textContent = s;
+  const setProgress = (p) => $('bar').style.width = (p * 100).toFixed(1) + '%';
+  // O overlay guarda no maximo LOG_DOM_MAX linhas. Sem esse teto cada linha
+  // impressa vira um <div> permanente: com o teto do rastro [op] levantado para
+  // 250 mil linhas isso e um vazamento de DOM que trava a aba muito antes de a
+  // sessao acabar. Ninguem rola 250 mil linhas na tela -- o log que vale e o que
+  // vai para o disco via POST /__log__.
+  const LOG_DOM_MAX = 400;
+  const logLine = (s, cls) => {
+    const box = $('log');
+    const d = document.createElement('div');
+    if (cls) d.className = cls;
+    d.textContent = s;
+    box.appendChild(d);
+    while (box.childElementCount > LOG_DOM_MAX)
+      box.removeChild(box.firstElementChild);
+    box.scrollTop = box.scrollHeight;
+  };
+
+  // Resize canvas to viewport (minus tiny padding for toolbar).
+  // O SHELL NAO MEXE MAIS NO TAMANHO DO CANVAS.
+  //
+  // Historico curto, porque cada tentativa piorou de um jeito diferente:
+  //   1. buffer em pixels de dispositivo (x devicePixelRatio) -> "fez stretch",
+  //      porque o client LE canvas.width para montar a viewport dele: buffer
+  //      maior = mundo maior, esticado.
+  //   2. forcar innerWidth/innerHeight -> o SDL sobrescreve na inicializacao e
+  //      o resultado ficava diferente em cada porta, conforme quem ganhava a
+  //      corrida. Era isso que fazia a 8778 renderizar de um jeito e a 8779 de
+  //      outro.
+  //
+  // O client sabe o tamanho que quer e o desenha 1:1. Qualquer ajuste nosso e
+  // reamostragem em cima disso -- que e literalmente o "despixelizando" que o
+  // usuario descreve. Entao nao ajustamos nada: o canvas fica no tamanho
+  // original e o #wrap apenas o CENTRALIZA na janela.
+  //
+  // Se um dia for preciso mudar a area de jogo, o lugar e a configuracao do
+  // proprio client (zoom/escala da interface), que redimensiona o mundo sem
+  // reamostrar.
+
+  // Single-threaded build: no SharedArrayBuffer / COOP/COEP needed.
+  // Just verify WebGL2.
+  if (!window.WebGL2RenderingContext) {
+    setStatus('WebGL2 indisponível. Use Chrome/Edge/Firefox recente.');
+    $('log').classList.add('show');
+    logLine('WebGL2 not supported by this browser.', 'err');
+  }
+
+  // Cache-busting nonce — forces fresh fetch of otclient.wasm / otclient.data
+  // every reload (defeats Chrome's aggressive cache that ignores no-store).
+  const __cacheBust = Date.now().toString(36);
+  // A PORTA entra no carimbo do log. Sem ela cada aba vira so um token
+  // opaco, e com 6 instancias abertas da para cruzar linhas de clientes
+  // DIFERENTES achando que sao o mesmo -- foi o que aconteceu: a hunt era
+  // a 8778 e a reward a 8779. Com p78/p79 no prefixo, separar vira um grep.
+  const __porta = (location.port || '0');
+  const __tag = 'p' + __porta.slice(-2) + ':' + __cacheBust;
+
+  // ---- Onde os pesados sao buscados ----
+  //
+  // Cada porta e uma ORIGEM diferente para o navegador, e o cache HTTP e
+  // isolado por origem. Com 6 clientes abertos, otclient.data (339 MB) e
+  // Rubinot.spr (957 MB) eram baixados SEIS vezes -- e o __cacheBust, que e
+  // Date.now(), fazia isso se repetir a cada reload, porque a URL nunca
+  // repetia e o cache nunca podia ser reusado.
+  //
+  // Duas mudancas: os pesados passam a sair sempre da MESMA origem (o proxy e
+  // um processo so escutando nas 6 portas, entao 8778 serve a todas), e sem
+  // nonce. A garantia de versao agora vem do ETag do proxy: o navegador
+  // revalida e recebe 304 quando o build nao mudou, ou o arquivo novo quando
+  // mudou. O nonce continua em uso como identificador de aba no log.
+  const __ORIGEM_ASSETS = location.protocol + '//' + location.hostname + ':8778';
+  const __mesmaOrigem = (location.port === '8778');
+
+  // ---- Persistencia do write dir (IDBFS) ----
+  //
+  // ONDE FICA O WRITE DIR (lido do codigo, nao chutado):
+  //   main.cpp:102        g_resources.setupWriteDir(g_app.getName(), g_app.getCompactName())
+  //   resourcemanager.cpp:148  localDir = PHYSFS_getPrefDir(product, app)  -> mount + setWriteDir
+  //   physfs_platforms.h:  __EMSCRIPTEN__ => PHYSFS_PLATFORM_UNIX
+  //   physfs_platform_unix.c:335  prefDir = (XDG_DATA_HOME ou $HOME + "/.local/share/") + app + "/"
+  //   physfs_platform_posix.c:89  $HOME; no Emscripten HOME=/home/web_user (libwasi.js:58)
+  //   init.lua:2          APP_NAME = "otclientv8"  (= getCompactName(); tambem e o fallback
+  //                       hardcoded em resourcemanager.cpp:300, entao os dois caminhos batem)
+  //   =>  /home/web_user/.local/share/otclientv8
+  //
+  // Esse caminho vive em MEMFS: memoria do modulo, zerada a cada reload. Por isso
+  // config.otml, /bot/**, hotkeys, layout de janela e minimap<versao>.otmm nao
+  // sobreviviam ao F5. Montamos IDBFS SO nesse diretorio.
+  //
+  // NUNCA montar IDBFS em "/" nem em "/data": esses vem do file_packager
+  // (otclient.data, ~356 MB) e do fetch do Rubinot.spr (~957 MB) — espelhar isso
+  // no IndexedDB estoura a quota e trava a aba. O write dir tem ordem de MBs.
+  const PERSIST_DIR = '/home/web_user/.local/share/otclientv8';
+  let __persistReady = false;
+
+  // ---- Minimapa: local no IDBFS, master compartilhado no proxy ----
+  //
+  // O minimapa e conhecimento do MUNDO, nao do personagem: o que um char descobre
+  // vale para todos. Guardar isso SO no IndexedDB nao resolve, porque o
+  // armazenamento do navegador e por ORIGEM e a origem inclui a PORTA -- e o
+  // cellenium-local-proxy.js sobe 6 portas, uma por personagem (ver a trava de aba
+  // unica logo abaixo). Seriam 6 minimapas isolados que nao tem como se falar.
+  // O proxy e o unico ponto comum entre elas, entao o acumulado mora la.
+  //
+  // O arquivo LOCAL continua sendo a fonte de verdade desta origem e continua
+  // cumulativo: se o proxy estiver fora do ar, nada e perdido -- o boot seguinte
+  // reenvia o arquivo inteiro. O master e bonus, nunca dependencia.
+  //
+  // O master vai para a RAIZ do MEMFS e nao por cima de /data/minimap.otmm de
+  // proposito: escrever no /data seria corrida com o unpack do otclient.data
+  // (356 MB). O precedente do Rubinot.spr (mais abaixo) so escapa dela porque
+  // aquele fetch demora ~10 s; um fetch de ~2 MB chegaria antes e seria
+  // sobrescrito. Nome novo = sem corrida. O PHYSFS enxerga '/' (monta o work dir
+  // em getCurrentDir(), que no WASM e '/'), igual ao /autologin.json.
+  const MINIMAP_MASTER_MEM = '/minimap_master.otmm';
+  const MINIMAP_ENDPOINT   = '__minimap__/master.otmm';
+  const MINIMAP_RE         = /^minimap\d+\.otmm$/;   // nome que o game_minimap grava
+  const __mmSent = new Map();   // arquivo -> mtime do ultimo POST aceito
+  let __mmBusy = false;
+
+  // Envia TODOS os minimap<versao>.otmm do write dir cujo mtime mudou desde o
+  // ultimo POST aceito. De proposito NAO checa __persistOwner: a segunda aba da
+  // mesma porta nao pode gravar no IndexedDB (sobrescreveria a config da
+  // primeira), mas pode e deve mandar o minimapa dela -- o proxy funde tile a
+  // tile, entao nao ha o que sobrescrever. Hoje o que essa aba explora e
+  // simplesmente jogado fora.
+  async function __mmDrain(forcar) {
+    if (__mmBusy || typeof FS === 'undefined') return;
+    __mmBusy = true;
+    try {
+      let nomes = [];
+      try { nomes = FS.readdir(PERSIST_DIR).filter((f) => MINIMAP_RE.test(f)); } catch (e) { return; }
+      for (const nome of nomes) {
+        const p = PERSIST_DIR + '/' + nome;
+        let st;
+        try { st = FS.stat(p); } catch (e) { continue; }
+        if (!st || !st.size) continue;
+        const mt = (st.mtime instanceof Date) ? st.mtime.getTime() : st.mtime;
+        if (!forcar && __mmSent.get(nome) === mt) continue;
+        let bytes;
+        try { bytes = FS.readFile(p); } catch (e) { continue; }
+        try {
+          const r = await fetch(MINIMAP_ENDPOINT, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: bytes
+          });
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          __mmSent.set(nome, mt);
+          console.log(`[minimap] ${nome} (${(bytes.length / 1024).toFixed(0)} KB) -> master`);
+        } catch (e) {
+          // Nao marca como enviado: o proximo tick tenta de novo. O dado nao se
+          // perde porque o arquivo local e cumulativo.
+          console.warn('[minimap] POST falhou (' + e.message + '), tentando de novo depois');
+        }
+      }
+    } finally { __mmBusy = false; }
+  }
+
+  function __persistMount() {
+    const idbfs = (typeof IDBFS !== 'undefined')
+      ? IDBFS
+      : (typeof FS !== 'undefined' && FS.filesystems && FS.filesystems.IDBFS);
+    if (!idbfs) {
+      console.error('[persist] IDBFS ausente — faltou -lidbfs.js no link. Nada sera salvo.');
+      return;
+    }
+
+    // Gate obrigatorio: o main() so pode rodar depois do syncfs(true). Se o client
+    // chegar no setupWriteDir com o dir ainda vazio, ele le a config default e
+    // regrava por cima do que estava salvo — perde tudo silenciosamente.
+    addRunDependency('idbfs-load');
+    try {
+      // O mountpoint precisa existir antes do mount. PHYSFS_getPrefDir tambem cria
+      // essa arvore, mas so la no main(), tarde demais.
+      FS.mkdirTree(PERSIST_DIR);
+      // autoPersist: o IDBFS embrulha mknod/write/close/unlink/rename/rmdir e agenda
+      // um syncfs(false) com setTimeout(0) — ou seja, no fim do frame em que o
+      // arquivo foi fechado, ja coalescido (libidbfs.js:22 queuePersist). Cobre
+      // g_settings.save(), os writeFileContents do game_bot e o saveOtmm sem
+      // precisar de nenhum hook em C++.
+      // autoPersist SO na aba dona. Ele grava por conta propria no fim do frame
+      // de cada write, sem passar pelo __persistFlush -- sem esta condicao a
+      // segunda aba continuaria sobrescrevendo a config da primeira por baixo,
+      // e a trava acima nao serviria de nada. A resolucao do dono acontece na
+      // carga do script; aqui, dentro do preRun (depois do fetch do wasm), ela
+      // ja esta decidida ha varios segundos.
+      FS.mount(idbfs, { autoPersist: __persistOwner }, PERSIST_DIR);
+    } catch (e) {
+      console.error('[persist] mount falhou: ' + e);
+      removeRunDependency('idbfs-load');
+      return;
+    }
+
+    const t0 = performance.now();
+    FS.syncfs(true, (err) => {
+      if (err) {
+        // Modo anonimo / storage bloqueado: o jogo roda, so nao persiste.
+        console.error('[persist] syncfs(populate) falhou: ' + err);
+      } else {
+        __persistReady = true;
+        let n = 0;
+        try { n = FS.readdir(PERSIST_DIR).filter((f) => f !== '.' && f !== '..').length; } catch (e) {}
+        console.log(`[persist] write dir ${PERSIST_DIR} restaurado do IndexedDB ` +
+                    `(${n} entradas no topo, ${(performance.now() - t0).toFixed(0)} ms)`);
+      }
+
+      // Sequencia amarrada, segurando a run dependency ate o fim:
+      //   1. POSTa o minimapa local (que acabou de vir do IndexedDB);
+      //   2. SO ENTAO baixa o master -- assim ele ja vem com o item 1 dentro.
+      // Inverter a ordem faria o boot baixar um master defasado e o jogador ver
+      // um buraco no mapa ate a sessao seguinte.
+      (async () => {
+        try {
+          await __mmDrain(true);
+          // Timeout OBRIGATORIO: fetch nao tem timeout proprio e catch nao pega
+          // "pendurado". Um proxy que aceita a conexao e nao responde deixaria
+          // main() sem nunca ser chamado -- tela de load eterna, sem erro.
+          const ac = new AbortController();
+          const t = setTimeout(() => ac.abort(), 8000);
+          try {
+            const r = await fetch(MINIMAP_ENDPOINT + '?v=' + __cacheBust,
+                                  { cache: 'no-store', signal: ac.signal });
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            const ab = await r.arrayBuffer();
+            if (ab.byteLength > 27) {
+              FS.writeFile(MINIMAP_MASTER_MEM, new Uint8Array(ab));
+              console.log(`[minimap] master do proxy: ${(ab.byteLength / 1048576).toFixed(2)} MB`);
+            }
+          } finally { clearTimeout(t); }
+        } catch (e) {
+          // Proxy sem a rota / fora do ar / primeira execucao: cai no arquivo
+          // local + mapa do pacote. Degrada, nao quebra.
+          console.warn('[minimap] master indisponivel (' + e.message +
+                       '), seguindo com o mapa local + o do pacote');
+        } finally {
+          removeRunDependency('idbfs-load');
+        }
+      })();
+    });
+  }
+
+  // Flush best-effort. Com autoPersist ligado quase nunca ha o que fazer aqui — e
+  // um syncfs sem mudanca custa so um readdir/lstat da arvore do write dir (dezenas
+  // de entradas) mais um cursor readonly no IndexedDB, ambos irrisorios. O
+  // reconcile compara mtime e so serializa arquivo que mudou (libidbfs.js:313),
+  // entao o unico item caro (minimap<versao>.otmm, ~2 MB) so paga quando o
+  // game_minimap.saveMap() roda, no logout.
+  // ---- Trava de aba unica por origem ----
+  //
+  // O IndexedDB e por ORIGEM (esquema+host+PORTA), entao um personagem por porta
+  // ja tem config isolada. O que NAO esta protegido e abrir DUAS abas na MESMA
+  // porta: cada uma carrega a config para a memoria ao abrir e regrava a arvore
+  // inteira ao salvar, entao a ultima a escrever apaga silenciosamente o que a
+  // outra fez -- config de bot, hotkeys, layout, minimap.
+  //
+  // Em vez de bloquear a segunda aba (ela pode ser proposital, para so olhar),
+  // ela roda normalmente mas NAO persiste. Perder o que a segunda aba mudou e
+  // muito melhor que perder o que a primeira ja tinha salvo.
+  let __persistOwner = true;
+  try {
+    const ch = new BroadcastChannel('otclientdc-persist');
+    ch.onmessage = (ev) => {
+      if (ev.data === 'quem-esta-ai' && __persistOwner) ch.postMessage('eu-sou-o-dono');
+      else if (ev.data === 'eu-sou-o-dono' && __persistOwner) {
+        __persistOwner = false;
+        console.warn('[persist] outra aba nesta MESMA porta ja e a dona da config. ' +
+                     'Esta aba roda normal, mas NAO vai salvar (evita sobrescrever a outra). ' +
+                     'Para dois personagens com config propria, use uma porta por personagem.');
+      }
+    };
+    ch.postMessage('quem-esta-ai');
+  } catch (e) { /* navegador sem BroadcastChannel: segue sem a trava */ }
+
+  const __persistFlush = (() => {
+    let inFlight = false;
+    return () => {
+      if (!__persistOwner) return;
+      if (inFlight || !__persistReady || typeof FS === 'undefined') return;
+      inFlight = true;
+      try {
+        FS.syncfs(false, (err) => {
+          inFlight = false;
+          if (err) console.error('[persist] flush falhou: ' + err);
+        });
+      } catch (e) { inFlight = false; }
+    };
+  })();
+
+  // Gatilhos: esconder a aba e fechar a pagina sao os dois momentos em que o
+  // usuario perde dados. pagehide/beforeunload sao best-effort (a transacao do
+  // IndexedDB pode nao commitar durante o unload) — quem realmente garante e o
+  // autoPersist, que ja gravou um frame depois de cada write.
+  document.addEventListener('visibilitychange', () => { if (document.hidden) __persistFlush(); });
+  window.addEventListener('pagehide', __persistFlush);
+  window.addEventListener('beforeunload', __persistFlush);
+  // Rede de seguranca de baixa frequencia. 60 s e deliberado: mais curto nao
+  // acrescenta nada (autoPersist ja cobre cada write) e so paga o custo do walk.
+  setInterval(__persistFlush, 60000);
+
+  // Dreno do minimapa para o master. O client so reescreve o arquivo quando o
+  // game_minimap.autoSaveMap() dispara (a cada 2 min, e so se algo mudou), entao
+  // aqui e barato: na maioria dos ticks o mtime nao mudou e nao ha POST.
+  setInterval(() => { __mmDrain(false); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) __mmDrain(false); });
+
+  // ---- ANTI-THROTTLE DE SEGUNDO PLANO (o fix do "clicar pra atualizar") ----
+  // O main loop do WASM roda com emscripten_sleep(1) = setTimeout, e o Chrome
+  // ESTRANGULA setTimeout para ~1000 ms em aba/janela SEM FOCO. Com multi-box,
+  // os clients sem foco caem a ~1 tick/s: o poll() da REDE empilha e, ao voltar
+  // o foco, processa um lote de uma vez -> estoura a prewalk (drift do centro),
+  // o tracking (monstro invisivel) e o render (faixa preta). "Ter que clicar pra
+  // atualizar" e exatamente esse sintoma.
+  //
+  // O Chrome NAO estrangula timers de aba AUDIVEL. Um oscilador Web Audio quase
+  // inaudivel mantem a aba audivel -> setTimeout no ritmo normal -> o loop roda
+  // cheio mesmo em background e a rede nao empilha. AudioContext exige gesto do
+  // usuario (autoplay policy), entao inicia no primeiro clique/tecla (o proprio
+  // login ja serve de gesto).
+  (function keepAliveNoBackground() {
+    let actx = null, started = false;
+    function start() {
+      if (started) return;
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        actx = new AC();
+        const osc = actx.createOscillator();
+        const gain = actx.createGain();
+        gain.gain.value = 0.0015;              // inaudivel, mas conta como "tocando"
+        osc.type = 'sine'; osc.frequency.value = 30;
+        osc.connect(gain); gain.connect(actx.destination);
+        osc.start();
+        started = true;
+        console.log('[keepAlive] audio silencioso ligado -- aba nao sera estrangulada em background');
+      } catch (e) { console.warn('[keepAlive] falhou: ' + e.message); }
+    }
+    ['click', 'keydown', 'pointerdown', 'touchstart'].forEach(ev =>
+      window.addEventListener(ev, start, { capture: true }));
+    const resume = () => { if (actx && actx.state === 'suspended') actx.resume().catch(() => {}); };
+    document.addEventListener('visibilitychange', resume);
+    setInterval(resume, 5000);
+
+    // [ESTRANGULA] Duas lacunas do desenho acima, fechadas aqui.
+    //
+    // 1. O oscilador so ligava no PRIMEIRO clique/tecla DESTA aba. Com autologin
+    //    (ou multi-box, onde so uma aba recebe foco), uma aba pode passar a
+    //    sessao inteira sem nenhum gesto -- e fica sem protecao nenhuma, com o
+    //    setTimeout estrangulado a ~1000 ms. Os sintomas sao exatamente os que o
+    //    comentario acima lista: faixa preta, monstro invisivel, drift do centro.
+    //    Tento ligar ja no load: se a politica de autoplay recusar, o caminho por
+    //    gesto continua valendo como estava.
+    try { start(); } catch (e) {}
+
+    // 2. Nao havia como SABER se a aba estava sendo estrangulada -- o
+    //    console.log nao vai para o disco. Este vigia MEDE: agenda 250 ms e
+    //    compara com o tempo real decorrido. Atraso acima de 800 ms so acontece
+    //    com a aba estrangulada. Reporta pelo dreno normal do log (a palavra
+    //    ERROR e o que o _msgKEEP procura), com a porta ja no prefixo.
+    (function vigiaEstrangulamento() {
+      let atrasos = 0, pior = 0, ticks = 0, ultimo = Date.now();
+      setInterval(function () {
+        const agora = Date.now();
+        const decorrido = agora - ultimo;
+        ultimo = agora;
+        ticks++;
+        if (decorrido > 800) {
+          atrasos++;
+          if (decorrido > pior) pior = decorrido;
+        }
+        // Um resumo a cada ~60 s, e so quando houve atraso.
+        if (ticks % 240 === 0 && atrasos > 0) {
+          const linha = 'ERROR: [ESTRANGULA] aba estrangulada: ' + atrasos +
+            ' de ' + ticks + ' ticks acima de 800ms (pior=' + pior + 'ms)' +
+            ' | audioLigado=' + started +
+            ' | estadoAudio=' + (actx ? actx.state : 'sem-audio') +
+            ' | visivel=' + (document.visibilityState === 'visible');
+          if (window._msgLog && window._msgLog.length < 400000) window._msgLog.push(linha);
+          atrasos = 0; pior = 0;
+        }
+      }, 250);
+    })();
+  })();
+
+  // RE: captura para alinhar o protocolgameparse com o wire format 1520.
+  // Module.print abaixo filtra as linhas interessantes para window._msgLog;
+  // depois de jogar, basta chamar `_dump()` no DevTools console pra baixar.
+  window._msgLog = [];
+
+  // [ANGULO-C] Falha de RENDERIZACAO nao deixava rastro nenhum em disco.
+  // Duas fugas, as duas fechadas aqui:
+  //
+  //  1. Module.printErr (stderr do WASM) so chamava console.error -- nunca
+  //     empurrava para o _msgLog, entao aborto do emscripten, assert de C++ e
+  //     erro de GL morriam no console da maquina do usuario.
+  //  2. Erro de JS e perda de contexto WebGL nem passam pelo Module: quando a
+  //     GPU reseta, a tela quebra inteira (o proprio player some) e o client
+  //     nao tem como saber -- e sem canvas o log do jogo simplesmente para.
+  //
+  // Tudo isso agora entra no _msgLog e vai para o disco pelo mesmo dreno do
+  // POST /__log__. Prefixos proprios para dar grep: [STDERR], [JS], [GL].
+  const _pushLog = (s) => {
+    try {
+      if (window._msgLog && window._msgLog.length < 400000) window._msgLog.push(s);
+    } catch (e) {}
+  };
+  window.addEventListener('error', (ev) => {
+    _pushLog('[JS] ERROR ' + (ev.message || '?') + ' @ ' + (ev.filename || '?') +
+             ':' + (ev.lineno || 0) + (ev.error && ev.error.stack ? ' | ' + ev.error.stack.split('\n').slice(0,3).join(' / ') : ''));
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    _pushLog('[JS] ERROR promessa rejeitada: ' + (ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason)));
+  });
+  (() => {
+    const cv = $('canvas');
+    if (!cv) return;
+    // Perda de contexto e o suspeito numero 1 da "tela toda quebrada" nesta
+    // maquina (GPU integrada). preventDefault permite a restauracao.
+    cv.addEventListener('webglcontextlost', (ev) => {
+      ev.preventDefault();
+      _pushLog('[GL] ERROR contexto WebGL PERDIDO -- a tela para de renderizar aqui');
+    }, false);
+    cv.addEventListener('webglcontextrestored', () => {
+      _pushLog('[GL] contexto WebGL restaurado');
+    }, false);
+  })();
+
+  const _msgKEEP =['[rubinot-msg]', '[unhandled-opcode]', 'ProtocolGame parse exception', 'GameServer', '[opcode]', '[op]', '[tt]', '[dat]', '[msg]', '[drop]', '[imp]', '[zlib]', '[floor]', '[it]', '[mv]', '[cont]', '[botprot]', '[ghost]', '[botmenu]', 'ERROR', 'desync', 'Failed', '[STACKDBG]', '[OPTOTAL]', '[DRAIN]', '[THING]', '[tileDesync]', '[CRE]', '[TILE-CLAMP]', '[TILE-TRUNC]', '[ONDE]', '[RECUP]', '[DEL]', '[PRESO]', '[FANTASMA]', '[MORTE]', '[ALVO]', '[BUILD]', '[QUADRADO]', '[REGISTRO]', '[BRILHO]', '[FORGE]', '[DUP]', '[nasce]'];
+  const _msgCheck = (s) => { for (let i=0;i<_msgKEEP.length;i++) if (s.indexOf(_msgKEEP[i])>=0) return true; return false; };
+  window._dump = (filename) => {
+    filename = filename || 'rubinot-msg.log';
+    const txt = window._msgLog.join('\n') + '\n';
+    const blob = new Blob([txt], {type:'text/plain'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click();
+    setTimeout(()=>{ document.body.removeChild(a); URL.revokeObjectURL(url); }, 100);
+    console.log('Baixei '+filename+' com '+window._msgLog.length+' linhas');
+  };
+  window._dumpReset = () => { window._msgLog = []; };
+
+  // Envia o log interno do client para o proxy (POST /__log__), que grava em
+  // disco. Sem isso nao ha como inspecionar o parse rodando no browser do
+  // usuario -- o console fica na maquina dele.
+  (() => {
+    let sent = 0;
+    setInterval(() => {
+      const L = window._msgLog || [];
+      // O array encolheu debaixo de nos (_dumpReset(), ou o splice abaixo):
+      // sem rebobinar o 'sent' o dreno nunca mais manda nada, porque a condicao
+      // de saida logo abaixo passa a ser verdadeira para sempre.
+      if (L.length < sent) sent = 0;
+      if (L.length <= sent) return;
+      // 2000 e nao 400: com o teto do rastro [op] levantado (SD_OP_TRACE_CAP no
+      // protocolgameparse.cpp) o client gera muito mais linha por segundo do que
+      // antes. A 400/2s o dreno fica para tras e o fim da sessao -- justamente
+      // onde estao as mortes -- nunca chega ao disco.
+      const slice = L.slice(sent, sent + 2000);
+      sent += slice.length;
+      // Prefixo de INSTANCIA em cada linha. Medido em 06/08: 766 inversoes na
+      // sequencia op= do client_log.txt -- DUAS abas drenando no mesmo arquivo
+      // ao mesmo tempo. Uma aba zumbi (conexao morta) fabrica [QUADRADO]/
+      // CONGELADA em serie e contamina qualquer analise. Com o prefixo,
+      // separar as abas vira um grep: o token e o __cacheBust, unico por load.
+      fetch('__log__', { method: 'POST', body: slice.map(l => '[i:' + __tag + '] ' + l).join('\n') }).catch(() => {});
+      // Descarta o prefixo ja gravado em disco. Sem isto o _msgLog cresce pela
+      // sessao inteira -- com o teto do [op] em 250 mil linhas isso e dezenas de
+      // MB presos na aba. O que ja foi para o arquivo nao precisa de copia aqui;
+      // o _dump() do console continua servindo a janela recente.
+      if (sent > 20000) { L.splice(0, sent); sent = 0; }
+    }, 2000);
+  })();
+
+  // Module config — read by emcc-generated otclient.js when it loads.
+  // ---- Autologin por token de uso unico ----
+  //
+  // A tela de status abre o client com ?login=<token>. O token NAO e a senha:
+  // e um identificador opaco que vale por 60s e por UMA leitura so. Aqui ele e
+  // trocado pela credencial no proxy local e o resultado vai para um arquivo em
+  // MEMFS que o modulo Lua de login le e apaga. A senha nunca aparece na URL,
+  // no historico nem em log de servidor.
+  //
+  // A URL e limpa com replaceState logo apos a leitura, para o token nem ficar
+  // na barra de endereco de um F5.
+  var __autologin = null;
+  (function () {
+    var m = /[?&]login=([^&]+)/.exec(location.search);
+    if (!m) return;
+    var t = m[1];
+    history.replaceState(null, '', location.pathname);
+    addRunDependency('autologin');
+    fetch('__autologin__?t=' + encodeURIComponent(t), { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (!j || j.erro) { console.warn('[autologin] ' + ((j && j.erro) || 'falhou')); return; }
+        __autologin = j;
+        console.log('[autologin] credencial recebida para a conta ' + j.conta);
+      })
+      .catch(function (e) { console.warn('[autologin] ' + e.message); })
+      .finally(function () { removeRunDependency('autologin'); });
+  })();
+
+  var Module = {
+    // Sem nonce: o ETag do proxy ja garante a versao (304 quando nao mudou).
+    // O .data (339 MB) sai da origem unica para as 6 abas compartilharem uma
+    // copia; o .wasm fica na origem local, porque o navegador exige mesma
+    // origem para compilar WebAssembly em streaming sem CORS extra.
+    // REVERTIDO 16/08: redirecionar o .data para uma origem unica foi junto com
+    // o do .spr, que quebrou ("Failed to fetch"). O ganho de cache que ficou de
+    // pe e o ETag/304 do proxy, por origem -- medido, 0 bytes na revalidacao.
+    locateFile: (path) => path,
+    canvas: $('canvas'),
+    print: (text) => {
+      if (typeof text === 'string' && _msgCheck(text)) window._msgLog.push(text);
+      console.log(text); logLine(text);
+    },
+    // stderr vai INTEIRO para o disco (sem passar pelo _msgCheck): e raro e e
+    // exatamente onde aborto/assert/erro de GL aparecem. Ver [ANGULO-C] acima.
+    // stderr vai para o disco SEM passar pelo _msgCheck -- e onde aborto,
+    // assert e erro de GL aparecem. Unica excecao: "[ws] recv", que sai uma vez
+    // por PACOTE. Medido numa sessao: 456 das 1631 linhas eram so isso,
+    // afogando justamente o que a sonda existe para achar. As demais linhas de
+    // [ws] (open/close/error) ficam -- sao poucas e dizem quando a conexao caiu.
+    printErr: (text) => {
+      if (typeof text !== 'string' || text.indexOf('[ws] recv') < 0)
+        _pushLog('[STDERR] ERROR ' + text);
+      console.error(text); logLine(text, 'err');
+    },
+    setStatus: (text) => {
+      if (!text) { setStatus('Ready'); setProgress(1); return; }
+      const m = text.match(/([^(]+)\((\d+(\.\d+)?)\/(\d+)\)/);
+      if (m) {
+        setStatus(m[1].trim());
+        setProgress(parseFloat(m[2]) / parseFloat(m[4]));
+      } else {
+        setStatus(text);
+      }
+    },
+    monitorRunDependencies: (left) => {},
+    // O .spr do RubinOT tem ~957MB (1.17M sprites) — grande demais para o
+    // pacote de preload (o file_packager ja reclama em 333MB). Buscamos fora do
+    // bundle, em streaming, e escrevemos direto no MEMFS antes do main().
+    //
+    // FS.createLazyFile (Range sob demanda) seria o ideal, mas depende de XHR
+    // sincrono, que o Chrome bloqueia fora de web worker. Async + fetch resolve
+    // ao custo de segurar o arquivo inteiro em memoria.
+    preRun: [() => {
+      // Grava a credencial onde o Lua consegue ler (g_resources ve o MEMFS).
+      // Arquivo some assim que o modulo de login o consome.
+      if (__autologin) {
+        try {
+          FS.writeFile('/autologin.json', JSON.stringify(__autologin));
+          console.log('[autologin] /autologin.json gravado para o client');
+        } catch (e) { console.warn('[autologin] falha ao gravar: ' + e); }
+      }
+    }, () => {
+      const EXTRA = [
+        { dir: '/data/things/1520', name: 'Tibia.spr', url: 'assets/Rubinot.spr' },
+      ];
+      for (const f of EXTRA) {
+        addRunDependency('fetch-' + f.name);
+        (async () => {
+          try {
+            const t0 = performance.now();
+            // REVERTIDO 16/08 -- este arquivo fica na PROPRIA origem e COM nonce.
+            //
+            // Tentei duas coisas de uma vez: busca-lo de uma origem unica (para
+            // as 6 abas dividirem uma copia) e marca-lo cacheavel. Deu
+            // "Failed to fetch" e, na tentativa seguinte, algo pior e silencioso:
+            // o client subiu com o Tibia.spr do BUNDLE (300503 sprites) no lugar
+            // do Rubinot.spr (1170730) -- log "[SPR] ... sprites=300503 <<<
+            // PEQUENO" -- e a tela ficou preta com itens flutuando, porque os
+            // ids de chao caem fora da faixa do arquivo pequeno.
+            //
+            // 957 MB nao cabem no cache por entrada do navegador. Nos artefatos
+            // (pequenos) o ETag resolve e revalida em 304; aqui o cache nao e
+            // confiavel e o custo de errar e alto, entao rebaixa sempre.
+            const resp = await fetch(f.url + '?v=' + __cacheBust);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status);
+            const total = parseInt(resp.headers.get('Content-Length') || '0', 10);
+            const buf = new Uint8Array(total);
+            const reader = resp.body.getReader();
+            let at = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buf.set(value, at);
+              at += value.length;
+              if (total) Module.setStatus(`Carregando sprites (${(at / 1048576).toFixed(0)}/${(total / 1048576).toFixed(0)} MB)`);
+            }
+            // FALHAR ALTO. Antes, um download incompleto era engolido: o
+            // catch so escrevia no console e o finally liberava o main() do
+            // mesmo jeito. O client subia com o Tibia.spr do bundle (300503
+            // sprites) enquanto o .dat espera o Rubinot.spr (1170730) -- e
+            // desenhava a criatura errada, o quadro de direcao errado e a
+            // animacao de passo quebrada, sem UMA palavra na tela.
+            //
+            // Truncado nao serve para nada: melhor parar aqui, com o motivo
+            // visivel, do que jogar horas com o par errado sem saber.
+            if (total && at !== total) {
+              throw new Error(`recebi ${at} de ${total} bytes (truncado)`);
+            }
+            try { FS.unlink(f.dir + '/' + f.name); } catch (e) {}
+            FS.createDataFile(f.dir, f.name, buf, true, false, true);
+            console.log(`[assets] ${f.name} ${(at / 1048576).toFixed(0)} MB em ${((performance.now() - t0) / 1000).toFixed(1)}s`);
+          } catch (e) {
+            console.error('[assets] falhou em ' + f.name + ': ' + e);
+            // Visivel para o jogador, nao so no console.
+            try {
+              Module.setStatus('ERRO: ' + f.name + ' nao carregou (' + e.message +
+                               '). Recarregue a pagina -- jogar assim desenha sprites errados.');
+            } catch (e2) {}
+          } finally {
+            removeRunDependency('fetch-' + f.name);
+          }
+        })();
+      }
+    },
+    // Monta o IDBFS no write dir e restaura o IndexedDB antes do main().
+    // Disjunto do preRun acima: aquele mexe em /data, este so em /home/web_user.
+    __persistMount],
+    onRuntimeInitialized: () => {
+      // Hide overlay automatically when the wasm runtime is ready. The
+      // canvas takes over from here; audio context starts on first click
+      // anywhere on the page (browser policy).
+      $('overlay').classList.add('hidden');
+      $('canvas').focus();
+
+    },
+  };
+
+  // DESTRAVAR O AUDIO DO JOGO (alarmes do bot).
+  //
+  // O navegador cria todo AudioContext no estado "suspended" ate haver um gesto
+  // do usuario. O OpenAL do Emscripten -- que e o backend de g_sounds, e portanto
+  // de todo playSound do bot -- cria o contexto DELE la dentro, sem expor
+  // referencia nenhuma ao shell. A versao anterior tentava resolver isso
+  // chamando Module._audioCtxResume, que nunca existiu: era um no-op silencioso,
+  // e o contexto do OpenAL seguia suspenso para sempre. Resultado: alarme
+  // "tocava" (o codigo rodava inteiro, sem erro) e nao saia som nenhum.
+  //
+  // A correcao nao depende de conhecer quem criou o contexto: embrulhamos o
+  // proprio construtor de AudioContext e guardamos TODA instancia criada, venha
+  // do OpenAL, do SDL ou do keepAlive daqui de baixo. No primeiro gesto (e a
+  // cada volta para a aba) resumimos todos.
+  //
+  // O embrulho precisa ser instalado AGORA, antes de otclient.js carregar --
+  // depois que o OpenAL construir o contexto dele ja nao ha o que interceptar.
+  var audioCtxs = [];
+  (function() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    function Rastreado() {
+      var ctx = new (Function.prototype.bind.apply(AC, [null].concat([].slice.call(arguments))))();
+      audioCtxs.push(ctx);
+      return ctx;
+    }
+    Rastreado.prototype = AC.prototype;
+    window.AudioContext = Rastreado;
+    if (window.webkitAudioContext) window.webkitAudioContext = Rastreado;
+  })();
+
+  function destravarAudio() {
+    for (var i = 0; i < audioCtxs.length; i++) {
+      try { if (audioCtxs[i].state === 'suspended') audioCtxs[i].resume(); } catch (e) {}
+    }
+  }
+
+  // Nao e "uma vez so": o OpenAL costuma criar o contexto dele bem depois do
+  // primeiro clique (quando o modulo de som inicializa), e ai ele nasce suspenso
+  // de novo. Por isso seguimos destravando a cada gesto, o que e barato.
+  document.addEventListener('pointerdown', function() { destravarAudio(); keepAlive.arm(); });
+  document.addEventListener('keydown',     function() { destravarAudio(); });
+  document.addEventListener('visibilitychange', function() {
+    if (!document.hidden) destravarAudio();
+  });
+
+  // TOCAR SOM SEM DEPENDER DO LOOP DO JOGO (alarmes com a aba em segundo plano).
+  //
+  // O caminho normal e Lua -> g_sounds -> OpenAL. Neste build o OpenAL toca ogg
+  // por StreamSoundSource, que precisa de SoundManager::poll() reabastecendo a
+  // fila quadro a quadro -- e o navegador estrangula o loop principal de aba
+  // oculta. Dai o sintoma: alarme so tocava com a janela na frente.
+  //
+  // Forcar o caminho bufferizado do OpenAL foi tentado e foi PIOR: o som parou
+  // de tocar ate em primeiro plano (ver a nota em game_bot/functions/sound.lua).
+  // Entao o audio sai do OpenAL: lemos o .ogg do FS do Emscripten, decodificamos
+  // uma vez e tocamos por AudioBufferSourceNode. Quem reproduz passa a ser a
+  // thread de audio do navegador, que nao e estrangulada -- o mesmo mecanismo do
+  // keepAlive aqui de baixo, que ja se provou vivo em segundo plano.
+  //
+  // Contrato com o C++ (SoundManager::playBrowser): devolver true significa
+  // "assumi a reproducao". Na PRIMEIRA vez de cada arquivo devolvemos false de
+  // proposito, enquanto decodifica, para o OpenAL tocar imediatamente -- assim
+  // nao ha atraso nem silencio. Se a decodagem falhar, marcamos 'erro' e
+  // devolvemos false para sempre, e o OpenAL segue cuidando. Ou seja: este
+  // caminho so pode melhorar, nunca calar o som.
+  var somBuf = {};        // caminho -> AudioBuffer | 'carregando' | 'erro'
+  var somCtx = null;
+
+  function ctxSom() {
+    if (somCtx) return somCtx;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { somCtx = new AC(); } catch (e) { somCtx = null; }
+    return somCtx;   // ja entra em audioCtxs pelo embrulho la de cima
+  }
+
+  function lerDoFS(caminho) {
+    var fs = (typeof FS !== 'undefined') ? FS
+           : ((typeof Module !== 'undefined' && Module.FS) ? Module.FS : null);
+    if (!fs) return null;
+    // resolveSoundFile devolve caminho do PhysFS ("/sounds/alarm.ogg"); no FS do
+    // Emscripten o conteudo esta sob /data por causa do --preload-file. Tentamos
+    // os dois em vez de fixar um, para nao quebrar se o mapeamento mudar.
+    var tentativas = [caminho, '/data' + caminho];
+    for (var i = 0; i < tentativas.length; i++) {
+      try { return fs.readFile(tentativas[i]); } catch (e) {}
+    }
+    return null;
+  }
+
+  window.otcTocarSom = function(caminho) {
+    var ctx = ctxSom();
+    if (!ctx) return false;
+    var b = somBuf[caminho];
+
+    if (b && b !== 'erro' && b !== 'carregando') {
+      try {
+        if (ctx.state === 'suspended') ctx.resume();
+        var src = ctx.createBufferSource();
+        src.buffer = b;
+        src.connect(ctx.destination);
+        src.start(0);
+        return true;
+      } catch (e) { return false; }
+    }
+    if (b === 'erro' || b === 'carregando') return false;
+
+    var dados = lerDoFS(caminho);
+    if (!dados) { somBuf[caminho] = 'erro'; return false; }
+    somBuf[caminho] = 'carregando';
+    try {
+      // decodeAudioData consome o ArrayBuffer; a copia evita mexer na memoria
+      // do modulo WASM, que o FS.readFile pode devolver como view.
+      var ab = dados.buffer.slice(dados.byteOffset, dados.byteOffset + dados.byteLength);
+      ctx.decodeAudioData(ab,
+        function(buf) { somBuf[caminho] = buf; },
+        function()    { somBuf[caminho] = 'erro'; });
+    } catch (e) { somBuf[caminho] = 'erro'; }
+    return false;   // desta vez quem toca e o OpenAL, sem atraso
+  };
+
+  // ---- Manter o jogo rodando com o navegador minimizado ----
+  //
+  // O loop principal do WASM e single-thread e cede com emscripten_sleep, que
+  // no Emscripten vira setTimeout. O Chrome limita setTimeout de aba oculta a
+  // 1x/s, e depois de 5 min em background aplica "intensive throttling": ~1x/min.
+  // Resultado: minimizar congelava o jogo -- e junto com ele o ping de 1s, o que
+  // acabava derrubando a conexao.
+  //
+  // Nao existe API para desligar o throttling, mas paginas que PRODUZEM AUDIO
+  // ficam isentas dele. Entao, so enquanto a aba esta escondida, tocamos um
+  // oscilador de 30 Hz com ganho 0.0001: alto o bastante para o Chrome contar
+  // como "audivel", baixo o bastante para ser inaudivel. Efeito colateral
+  // visivel: a aba ganha o icone de som enquanto esta em segundo plano.
+  // Duas correcoes em relacao a primeira versao, que nao segurava a sessao:
+  //
+  // 1. GANHO ABAIXO DO LIMIAR. O Chrome so considera a pagina "audivel" -- e so
+  //    entao a isenta do throttling -- se o sinal passar do limiar de silencio
+  //    do audio power monitor, ~-72 dBFS (amplitude ~0.000244). O ganho antigo
+  //    era 0.0001, ABAIXO disso: tocava, mas contava como silencio, entao a
+  //    isencao nunca valia. Agora e 0.001 (~-60 dBFS), acima do limiar e ainda
+  //    assim inaudivel no volume normal.
+  //
+  // 2. CRIAR O CONTEXTO SO QUANDO JA ESTAVA ESCONDIDO. Iniciar/resumir um
+  //    AudioContext com a aba oculta costuma falhar. Agora o contexto e criado
+  //    e resumido no primeiro clique (com a pagina visivel) e fica ligado para
+  //    sempre; ao esconder so mexemos no ganho, que sempre funciona.
+  //
+  // Efeito colateral: a aba mostra o icone de som enquanto esta em segundo plano.
+  var keepAlive = (function() {
+    var ctx = null, gain = null, osc = null;
+    var AUDIBLE = 0.001;   // acima do limiar de silencio do Chrome (~0.000244)
+
+    function build() {
+      if (ctx) return;
+      try {
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        ctx = new AC();
+        gain = ctx.createGain();
+        gain.gain.value = document.hidden ? AUDIBLE : 0;
+        osc = ctx.createOscillator();
+        osc.frequency.value = 30;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+      } catch (e) { ctx = null; }
+      if (ctx && ctx.state === "suspended") { try { ctx.resume(); } catch (e) {} }
+    }
+
+    document.addEventListener("visibilitychange", function() {
+      if (!gain) return;
+      if (ctx && ctx.state === "suspended") { try { ctx.resume(); } catch (e) {} }
+      gain.gain.value = document.hidden ? AUDIBLE : 0;
+    });
+
+    // O AudioContext so pode iniciar apos um gesto do usuario.
+    return { arm: build };
+  })();
+
+  // ---- CLIPBOARD: ponte entre o navegador e o client -------------------------
+  //
+  // POR QUE existe: no Emscripten o SDL2 nao tem backend de clipboard (nao ha
+  // SDL_emscriptenclipboard.c no port). SDL_clipboard.c cai no ramo generico e
+  // guarda o texto num strdup dentro do proprio modulo WASM. Copiar/colar DENTRO
+  // do client sempre funcionou; com o mundo de fora, nunca -- nas duas direcoes.
+  //
+  // A ARMADILHA que mata a solucao obvia ("escutar 'paste' e mandar pro C++"):
+  // o proprio SDL cancela o Ctrl+V. Ele registra keydown em window na fase de
+  // BOLHA (emscripten_set_keydown_callback com useCapture=0 e alvo WINDOW) e
+  // devolve prevent_default para toda tecla com Ctrl (`keyEvent->ctrlKey` marca
+  // is_nav_key, o que impede o reset de prevent_default); libhtml5.js traduz o
+  // retorno em e.preventDefault(). E preventDefault no keydown cancela a ACAO
+  // PADRAO da tecla -- que no Ctrl+V e exatamente disparar o evento 'paste'.
+  // Enquanto o handler do SDL rodar, nenhum listener de 'paste' e chamado.
+  //
+  // Por isso matamos o Ctrl+V aqui na fase de CAPTURA em window, que roda antes
+  // de qualquer bolha. stopImmediatePropagation NAO cancela a acao padrao -- so
+  // impede outros listeners. Ninguem chama preventDefault, o navegador cola
+  // normalmente, o evento 'paste' entrega o texto de forma SINCRONA e sem pedir
+  // permissao, e o C++ reproduz a tecla no poll() DEPOIS de o texto ja estar
+  // guardado. Assim a MESMA tecla cola, sem corrida.
+  (function() {
+    var pendenteColar = 0;    // marca de um Ctrl+V engolido, 0 = ja resolvido
+    var caixaManual = null;   // ultimo recurso da COPIA (ver mais abaixo)
+
+    function ehTeclaColar(e) {
+      if (e.key === 'Insert') return e.shiftKey && !e.ctrlKey && !e.metaKey;
+      var v = (e.code === 'KeyV') || (e.key === 'v') || (e.key === 'V');
+      return v && (e.ctrlKey || e.metaKey) && !e.altKey;
+    }
+    function ehTeclaCopiar(e) {
+      var c = (e.code === 'KeyC') || (e.key === 'c') || (e.key === 'C');
+      return c && (e.ctrlKey || e.metaKey) && !e.altKey;
+    }
+    function entregarColagem(texto) {
+      if (!texto) return;
+      // ccall marshala a string JS para UTF-8 no heap do modulo; a conversao
+      // para cp1252 acontece do lado C++ (stdext::utf8_to_cp1252), que e o unico
+      // ponto de conversao de entrada -- o mesmo que o teclado usa.
+      try { Module.ccall('wasmClipboardPaste', null, ['string'], [texto]); }
+      catch (err) {}
+    }
+
+    window.addEventListener('keydown', function(e) {
+      if (caixaManual) {
+        // Com a caixa aberta o SDL nao pode ver tecla nenhuma: se visse o Ctrl+C
+        // chamaria preventDefault e mataria a copia NATIVA do navegador, que e
+        // justamente o que estamos pedindo ao usuario. E como parar a propagacao
+        // aqui impede o evento de chegar ao <textarea>, o tratamento tem que ser
+        // AQUI. Sem preventDefault: a acao padrao (copiar a selecao) segue viva.
+        e.stopImmediatePropagation();
+        if (e.key === 'Escape') fecharCaixaManual();
+        else if (ehTeclaCopiar(e)) setTimeout(fecharCaixaManual, 0);
+        return;
+      }
+      if (!ehTeclaColar(e)) return;
+      e.stopImmediatePropagation();   // NAO chamar preventDefault: e ele que cola
+      destravarAudio();               // o listener de audio em document nao vai
+                                      // mais receber esta tecla; paridade exata
+      pendenteColar = 1;
+      setTimeout(function() {
+        if (!pendenteColar) return;   // o evento 'paste' ja resolveu
+        pendenteColar = 0;
+        // Plano B: so chega aqui se o navegador nao disparou 'paste'. readText e
+        // assincrona e passa pela permissao clipboard-read, mas ainda estamos na
+        // janela de ~5s de ativacao transiente concedida pelo proprio Ctrl+V.
+        if (!navigator.clipboard || !navigator.clipboard.readText) return;
+        navigator.clipboard.readText().then(entregarColagem, function() {});
+      }, 200);
+    }, true);
+
+    // 'paste' entrega o texto SINCRONO e sem pedir permissao nenhuma: o dado vem
+    // do proprio gesto do usuario. Escutado em document/captura porque com o
+    // <canvas tabindex="-1"> focado o alvo e o elemento focado e o evento sobe
+    // ate document mesmo sem ser editavel.
+    document.addEventListener('paste', function(e) {
+      if (caixaManual) return;   // a caixa de copia manual tem vida propria
+      var t = '';
+      try { t = (e.clipboardData || window.clipboardData).getData('text/plain') || ''; }
+      catch (err) {}
+      pendenteColar = 0;
+      entregarColagem(t);
+    }, true);
+
+    // COPIAR: chamado pelo C++ em SDLWindow::setClipboardText, ja em UTF-8.
+    // Cobre tanto o Ctrl+C/Ctrl+X do UITextEdit quanto os "Copy name" do menu de
+    // contexto e o g_window.setClipboardText dos modulos Lua.
+    window.otcClipboardWrite = function(texto) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        // O Ctrl+C do usuario CONTA como gesto: a ativacao transiente dura ~5s e
+        // o poll do client roda no mesmo quadro do keydown. No Chrome nem gesto
+        // e preciso (clipboard-write e concedido a aba em foco); o Firefox exige
+        // o gesto, que temos. Quando vem de clique de menu, o gesto e o clique.
+        navigator.clipboard.writeText(texto).then(
+          function() {},
+          function() { copiarPorTextarea(texto); });
+        return;
+      }
+      copiarPorTextarea(texto);
+    };
+
+    // Plano B da copia: textarea fora da tela + execCommand('copy'). Sincrono e
+    // sem permissao, mas ainda exige gesto ativo -- que o Ctrl+C fornece.
+    function copiarPorTextarea(texto) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = texto;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-1000px';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) return;
+      } catch (e) {}
+      avisarCopiaManual(texto);
+    }
+
+    function fecharCaixaManual() {
+      if (!caixaManual) return;
+      try { document.body.removeChild(caixaManual); } catch (e) {}
+      caixaManual = null;
+      try { $('canvas').focus(); } catch (e) {}
+    }
+
+    // Ultimo recurso: mostra o texto ja selecionado para o usuario dar Ctrl+C.
+    // Nunca perdemos a copia em silencio.
+    function avisarCopiaManual(texto) {
+      if (caixaManual) return;
+      var box = document.createElement('div');
+      box.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);' +
+        'z-index:99;background:#111;border:1px solid #444;border-radius:4px;padding:12px;' +
+        'display:flex;flex-direction:column;gap:8px;max-width:80vw';
+      var msg = document.createElement('div');
+      msg.style.cssText = 'font-size:12px;color:#ccc';
+      msg.textContent = 'O navegador bloqueou a copia automatica. Pressione Ctrl+C (o texto ja esta selecionado) ou Esc para fechar.';
+      var ta = document.createElement('textarea');
+      ta.value = texto;
+      ta.style.cssText = 'width:420px;max-width:76vw;height:90px;background:#000;color:#eee;border:1px solid #333';
+      // Botao de fechar: o handler de captura engole TODO keydown enquanto a
+      // caixa existe, entao um clique tem que ser suficiente para sair dela.
+      var btn = document.createElement('button');
+      btn.textContent = 'Fechar';
+      btn.onclick = fecharCaixaManual;
+      box.appendChild(msg);
+      box.appendChild(ta);
+      box.appendChild(btn);
+      document.body.appendChild(box);
+      caixaManual = box;
+      ta.focus();
+      ta.select();
+    }
+  })();
+</script>
+
+<!-- Miracle 7.4 WebSocket hook: intercepts the login XTEA key (logged as K:...) and
+     decrypts the encrypted login-server response (charlist) using that key.
+     Must load BEFORE otclient.js so it wraps `window.WebSocket` before the WASM
+     creates one. Without this hook, the charlist arrives encrypted and the C++
+     parser reads garbage opcodes (0x99, 0xdc, …) → "Connecting to login server"
+     freeze. File: C:/dev/otcv8-miracle-build/hook2.js.
+
+     EXCLUSIVO DO MIRACLE. Este shell e compartilhado por todos os builds, mas o
+     hook so pode EXISTIR no build dir do Miracle. Ele embrulha window.WebSocket
+     globalmente e, a partir da 2a conexao (`ws._myIndex >= 2`), manda um ping de
+     18B do protocolo do Miracle e engaveta todo envio em `queuedSends` ate um
+     handshake que nunca completa contra outro servidor -> o 1o login funciona e
+     todo relogin trava ate dar F5 (o reload zera _wsCount). Foi o que aconteceu
+     no build do RubinOT: 305 pings alheios enviados ao servidor e o relogin
+     quebrado. Se o arquivo nao estiver no build dir, esta tag da 404 e o client
+     roda normal -- e esse o comportamento desejado nos demais builds. -->
+<script src="hook2.js"></script>
+
+<!-- Manual cache-busted script tag, replaces emcc's `{{{ SCRIPT }}}` so the .js
+     stays in sync with .wasm/.data. Apache caches /netunia/otclient.js as
+     immutable for 1 year; without ?v=, browsers reuse stale .js with new wasm
+     and abort with "EM_ASM constant not found" mismatch. -->
+<script>
+  document.write('<script async src="otclient.js"><\/script>');
+</script>
+</body>
+</html>

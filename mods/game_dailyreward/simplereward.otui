@@ -1,0 +1,114 @@
+// Janela ENXUTA do daily reward.
+//
+// A janela original (dailyreward.otui, 843 linhas + selectreward.otui) e um
+// port da interface oficial: arte propria, sete paineis de dia, icones de
+// bonus streak, historico. Ela existe e continua no modulo, mas so precisamos
+// de duas coisas -- confirmar o premio e, quando o premio for do tipo
+// "escolha", listar os itens para escolher. Este arquivo entrega exatamente
+// isso, com widgets de estilo padrao (nada de imagem propria), entao nao
+// depende de nenhum asset que possa faltar.
+
+SimpleRewardRow < Panel
+  height: 36
+  focusable: false
+
+  Item
+    id: item
+    virtual: true
+    phantom: true
+    size: 34 34
+    anchors.left: parent.left
+    anchors.verticalCenter: parent.verticalCenter
+
+  SpinBox
+    id: count
+    width: 74
+    anchors.right: parent.right
+    anchors.verticalCenter: parent.verticalCenter
+
+  Label
+    id: oz
+    width: 86
+    text-align: right
+    anchors.right: count.left
+    anchors.verticalCenter: parent.verticalCenter
+    margin-right: 8
+
+  Label
+    id: name
+    anchors.left: item.right
+    anchors.right: oz.left
+    anchors.verticalCenter: parent.verticalCenter
+    margin-left: 8
+    margin-right: 8
+
+SimpleRewardWindow < MainWindow
+  id: simpleRewardWindow
+  !text: tr('Daily Reward')
+  size: 480 420
+  @onEscape: modules.game_dailyreward.simpleClose()
+
+  Label
+    id: status
+    anchors.top: parent.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    text-align: center
+    text-auto-resize: true
+
+  Label
+    id: hint
+    anchors.top: status.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-top: 6
+    text-align: left
+    text-auto-resize: true
+
+  ScrollablePanel
+    id: list
+    anchors.top: hint.bottom
+    anchors.left: parent.left
+    anchors.right: parent.right
+    anchors.bottom: totals.top
+    margin-top: 8
+    margin-bottom: 8
+    padding-right: 12
+    vertical-scrollbar: listScroll
+    layout:
+      type: verticalBox
+      spacing: 2
+
+  VerticalScrollBar
+    id: listScroll
+    anchors.top: list.top
+    anchors.bottom: list.bottom
+    anchors.right: parent.right
+    step: 18
+    pixels-scroll: true
+
+  Label
+    id: totals
+    anchors.bottom: collect.top
+    anchors.left: parent.left
+    anchors.right: parent.right
+    margin-bottom: 8
+    text-align: left
+    text-auto-resize: true
+
+  Button
+    id: collect
+    !text: tr('Coletar')
+    width: 100
+    anchors.bottom: parent.bottom
+    anchors.right: parent.right
+    @onClick: modules.game_dailyreward.simpleCollect()
+
+  Button
+    id: close
+    !text: tr('Fechar')
+    width: 100
+    anchors.bottom: parent.bottom
+    anchors.right: collect.left
+    margin-right: 8
+    @onClick: modules.game_dailyreward.simpleClose()

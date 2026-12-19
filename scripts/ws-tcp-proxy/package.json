@@ -1,0 +1,10 @@
+{
+  "name": "ws-tcp-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WebSocket<->TCP proxy so the WASM OTClient (browser, no raw sockets) can reach a real Tibia-protocol TCP server.",
+  "main": "ws-tcp-proxy.js",
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

@@ -1,0 +1,10 @@
+NewHeadlessWindow < HeadlessWindow
+  anchors.centerIn: parent
+
+NewWindow < Window
+  anchors.centerIn: parent
+
+NewMainWindow < MainWindow
+
+ActionAssignWindow < MainWindow
+  size: 400 215

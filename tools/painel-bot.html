@@ -1,0 +1,260 @@
+<meta charset="utf-8">
+<title>Painel do Bot</title>
+<style>
+  :root{--bg:#14161a;--fg:#e6e6e6;--dim:#9aa0a6;--linha:#2a2e35;--card:#1b1e24;
+        --ok:#4a9d6a;--aviso:#c9a227;--erro:#c95050;--ac:#5b8dd9}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
+  header{padding:12px 18px;border-bottom:1px solid var(--linha);display:flex;
+         align-items:center;gap:14px;position:sticky;top:0;background:var(--bg);z-index:5}
+  h1{font-size:16px;margin:0;font-weight:600}
+  .estado{font-size:12px;color:var(--dim);margin-left:auto}
+  .estado.salvo{color:var(--ok)} .estado.erro{color:var(--erro)}
+  nav{display:flex;gap:4px;padding:10px 18px 0}
+  nav button{background:none;border:0;color:var(--dim);padding:8px 14px;cursor:pointer;
+             border-bottom:2px solid transparent;font-size:13px}
+  nav button.on{color:var(--fg);border-bottom-color:var(--ac)}
+  main{padding:16px 18px 40px}
+  .grade{display:grid;grid-template-columns:300px 1fr;gap:16px;align-items:start}
+  @media(max-width:860px){.grade{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--linha);border-radius:6px}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);
+           margin:0;padding:10px 12px;border-bottom:1px solid var(--linha)}
+  ul{list-style:none;margin:0;padding:0;max-height:60vh;overflow:auto}
+  li{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid var(--linha);cursor:pointer}
+  li:hover{background:#20242b} li.sel{background:#232a34}
+  li .nome{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  li .meta{font-size:11px;color:var(--dim)}
+  .acoes{display:flex;gap:6px;padding:10px 12px;border-top:1px solid var(--linha);flex-wrap:wrap}
+  button.b{background:#252a32;border:1px solid var(--linha);color:var(--fg);
+           border-radius:4px;padding:6px 11px;cursor:pointer;font-size:12px}
+  button.b:hover{border-color:var(--ac)} button.b.perigo:hover{border-color:var(--erro);color:var(--erro)}
+  textarea{width:100%;height:60vh;background:#101216;color:var(--fg);border:0;
+           border-top:1px solid var(--linha);padding:12px;font:12px/1.55 ui-monospace,Consolas,monospace;resize:vertical}
+  .vazio{padding:22px 12px;color:var(--dim);font-size:13px}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--linha);font-size:13px}
+  th{color:var(--dim);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+  .tag{display:inline-block;background:#252a32;border-radius:3px;padding:1px 7px;font-size:11px;color:var(--dim)}
+  .tag.on{background:#1e3a2a;color:#7fc99b}
+</style>
+
+<header>
+  <h1>Painel do Bot</h1>
+  <span class="estado" id="estado">pronto</span>
+</header>
+
+<nav>
+  <button class="on" data-aba="cave">Caves</button>
+  <button data-aba="target">Targets</button>
+  <button data-aba="script">Scripts</button>
+  <button data-aba="perfil">Personagens</button>
+</nav>
+
+<main>
+  <div class="grade" id="editor">
+    <div class="card">
+      <h2 id="tituloLista">Caves</h2>
+      <ul id="lista"></ul>
+      <div class="acoes">
+        <button class="b" id="btNovo">Novo</button>
+        <button class="b" id="btRenomear">Renomear</button>
+        <button class="b perigo" id="btApagar">Apagar</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2 id="tituloEditor">nenhum selecionado</h2>
+      <textarea id="conteudo" spellcheck="false" placeholder="selecione um item a esquerda"></textarea>
+    </div>
+  </div>
+
+  <div class="card" id="painelPerfil" hidden>
+    <h2>Estado por personagem</h2>
+    <table id="tabPerfil"><thead><tr>
+      <th>Personagem</th><th>Cave</th><th>Target</th><th>Scripts ativos</th><th>Atualizado</th>
+    </tr></thead><tbody></tbody></table>
+    <div class="vazio" id="semPerfil" hidden>
+      Nenhum personagem registrou estado ainda. O bot grava aqui no login.
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const estado = $('#estado');
+let aba = 'cave', itens = [], sel = null, timer = null, sujo = false;
+// Versao do item aberto. O proxy usa "o ultimo que modificar e o que vale":
+// salvar exige informar a versao que se esta substituindo, senao ele recusa
+// com "ja existe com conteudo diferente" para nao atropelar edicao alheia.
+let versaoAtual = '';
+
+function aviso(txt, tipo){ estado.textContent = txt; estado.className = 'estado ' + (tipo||''); }
+
+async function api(rota, corpo){
+  const r = await fetch(rota, {method:'POST', headers:{'Content-Type':'application/json'},
+                              body: JSON.stringify(corpo||{})});
+  const j = await r.json();
+  if (j.erro) throw new Error(j.erro);
+  return j;
+}
+
+// ---- listagem -------------------------------------------------------------
+async function carregarLista(){
+  itens = []; sel = null; $('#conteudo').value = '';
+  $('#tituloEditor').textContent = 'nenhum selecionado';
+  try{
+    if (aba === 'script'){
+      const j = await api('/__globalscripts__/listar');
+      itens = j.scripts || [];
+    } else if (aba !== 'perfil'){
+      // A resposta vem aninhada por tipo: {tipos:{cave:{configs:[...]}}}
+      const j = await api('/__botconfigs__/listar', {tipo: aba});
+      itens = ((j.tipos || {})[aba] || {}).configs || [];
+    }
+  }catch(e){ aviso('erro ao listar: ' + e.message, 'erro'); return; }
+  const ul = $('#lista'); ul.innerHTML = '';
+  if (!itens.length){ ul.innerHTML = '<div class="vazio">nada aqui ainda</div>'; }
+  itens.forEach((it, i) => {
+    const li = document.createElement('li');
+    li.innerHTML = '<span class="nome"></span><span class="meta"></span>';
+    li.querySelector('.nome').textContent = it.nome;
+    if (it.bytes) li.querySelector('.meta').textContent = it.bytes + ' B';
+    li.onclick = () => abrir(i);
+    ul.appendChild(li);
+  });
+  aviso(itens.length + ' item(ns)');
+}
+
+async function abrir(i){
+  if (sujo && !confirm('Ha alteracao nao salva. Descartar?')) return;
+  sel = i; sujo = false;
+  [...$('#lista').children].forEach((li,k)=>li.classList.toggle('sel', k===i));
+  const nome = itens[i].nome;
+  $('#tituloEditor').textContent = nome;
+  try{
+    const rota = aba === 'script' ? '/__globalscripts__/carregar' : '/__botconfigs__/carregar';
+    const corpo = aba === 'script' ? {nome} : {tipo: aba, nome};
+    const j = await api(rota, corpo);
+    // botconfigs devolve "conteudo"; globalscripts devolve "codigo"
+    $('#conteudo').value = (aba === 'script' ? j.codigo : j.conteudo) || '';
+    versaoAtual = j.versao || '';
+    aviso('carregado');
+  }catch(e){ aviso('erro ao abrir: ' + e.message, 'erro'); }
+}
+
+// ---- gravacao automatica --------------------------------------------------
+// "modificou ja salva": nao ha botao de enviar. Espera 800 ms sem digitacao
+// para nao gravar a cada tecla.
+$('#conteudo').addEventListener('input', () => {
+  if (sel === null) return;
+  sujo = true; aviso('editando...');
+  clearTimeout(timer);
+  timer = setTimeout(salvar, 800);
+});
+
+async function salvar(){
+  if (sel === null) return;
+  const nome = itens[sel].nome, texto = $('#conteudo').value;
+  const rota = aba === 'script' ? '/__globalscripts__/salvar' : '/__botconfigs__/salvar';
+  const monta = (v) => aba === 'script'
+    ? {nome, codigo: texto, substituir: v}
+    : {tipo: aba, nome, conteudo: texto, substituir: v};
+  try{
+    let j;
+    try {
+      j = await api(rota, monta(versaoAtual));
+    } catch (e) {
+      // Alguem gravou entre o nosso carregar e o nosso salvar. A regra
+      // combinada e "o ultimo que modificar e o que vale", entao repetimos
+      // uma vez com a versao que o proxy informou na recusa.
+      const r = await fetch(rota, {method:'POST', headers:{'Content-Type':'application/json'},
+                                   body: JSON.stringify(monta(versaoAtual))});
+      const neg = await r.json();
+      if (!neg.versao) throw e;
+      j = await api(rota, monta(neg.versao));
+    }
+    versaoAtual = j.versao || versaoAtual;
+    sujo = false; aviso('salvo ' + new Date().toLocaleTimeString(), 'salvo');
+  }catch(e){ aviso('NAO salvou: ' + e.message, 'erro'); }
+}
+
+// ---- acoes ----------------------------------------------------------------
+$('#btNovo').onclick = async () => {
+  const nome = prompt('Nome do novo ' + aba + ':'); if (!nome) return;
+  try{
+    if (aba === 'script') await api('/__globalscripts__/salvar', {nome, codigo:''});
+    else await api('/__botconfigs__/salvar', {tipo:aba, nome, conteudo:'', substituir:true});
+    await carregarLista();
+  }catch(e){ aviso('erro: ' + e.message, 'erro'); }
+};
+
+$('#btRenomear').onclick = async () => {
+  if (sel === null) return alert('selecione um item');
+  const velho = itens[sel].nome;
+  const novo = prompt('Novo nome:', velho); if (!novo || novo === velho) return;
+  const texto = $('#conteudo').value;
+  try{
+    if (aba === 'script'){
+      await api('/__globalscripts__/salvar', {nome:novo, codigo:texto});
+      await api('/__globalscripts__/apagar', {nome:velho});
+    } else {
+      await api('/__botconfigs__/salvar', {tipo:aba, nome:novo, conteudo:texto, substituir:true});
+      await api('/__botconfigs__/apagar', {tipo:aba, nome:velho});
+    }
+    await carregarLista();
+  }catch(e){ aviso('erro ao renomear: ' + e.message, 'erro'); }
+};
+
+$('#btApagar').onclick = async () => {
+  if (sel === null) return alert('selecione um item');
+  const nome = itens[sel].nome;
+  if (!confirm('Apagar "' + nome + '"? Vai para a _lixeira.')) return;
+  try{
+    if (aba === 'script') await api('/__globalscripts__/apagar', {nome});
+    else await api('/__botconfigs__/apagar', {tipo:aba, nome});
+    await carregarLista();
+  }catch(e){ aviso('erro ao apagar: ' + e.message, 'erro'); }
+};
+
+// ---- personagens ----------------------------------------------------------
+async function carregarPerfis(){
+  const tb = $('#tabPerfil tbody'); tb.innerHTML = '';
+  try{
+    const j = await api('/__perfil__/listar');
+    const ps = j.perfis || [];
+    $('#semPerfil').hidden = ps.length > 0;
+    for (const p of ps){
+      const d = p.dados || {};
+      const ativos = Object.entries(d.scriptsAtivos || {})
+        .filter(([,v]) => v).map(([k]) => k);
+      const tr = document.createElement('tr');
+      tr.innerHTML = '<td></td><td></td><td></td><td></td><td></td>';
+      const c = tr.children;
+      c[0].textContent = p.nome;
+      c[1].textContent = d.cave || '-';
+      c[2].textContent = d.target || '-';
+      c[3].innerHTML = ativos.length
+        ? ativos.map(a => '<span class="tag on"></span>').join(' ')
+        : '<span class="tag">nenhum</span>';
+      [...c[3].querySelectorAll('.tag.on')].forEach((t,i)=>t.textContent = ativos[i]);
+      c[4].textContent = new Date(p.atualizado).toLocaleString();
+      tb.appendChild(tr);
+    }
+    aviso(ps.length + ' personagem(ns)');
+  }catch(e){ aviso('erro: ' + e.message, 'erro'); }
+}
+
+// ---- abas -----------------------------------------------------------------
+document.querySelectorAll('nav button').forEach(b => b.onclick = async () => {
+  document.querySelectorAll('nav button').forEach(x => x.classList.remove('on'));
+  b.classList.add('on');
+  aba = b.dataset.aba;
+  const ehPerfil = aba === 'perfil';
+  $('#editor').hidden = ehPerfil;
+  $('#painelPerfil').hidden = !ehPerfil;
+  $('#tituloLista').textContent = b.textContent;
+  if (ehPerfil) await carregarPerfis(); else await carregarLista();
+});
+
+carregarLista();
+</script>

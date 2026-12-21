@@ -11508,13 +11508,6 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
         int speed = msg->getU16();
         int skull = msg->getU8();
         int shield = msg->getU8();
-        // [RUBINOT-2026-12] Novo u8 entre shield e emblem (presente em 0x61 e 0x62,
-        // valores medidos 0x00 / 0x0b). Sem consumir este byte, o registro de
-        // criatura ficava 1B atrasado: emblem caia em creatureType, mark=0xff e
-        // vocation=0x0c..0x0f desalinhavam e o 0x4B abortava no primeiro player
-        // com "invalid thing id (0)" deixando 2/3 do mapa preto.
-        if (rubinot)
-            msg->getU8();
         int emblem = -1;
         if (unknown)                                    // emblem: unknown (0x61) only
             emblem = msg->getU8();
@@ -11558,6 +11551,8 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
     // Guardado aqui porque o primeiro creatureType morre de escopo no bloco else.
     int ct1Dbg = -1;
     uint idDbg = 0;
+    int rubinotCt1 = 0;
+    bool rubinotKnownFixCreated = false;
     bool known = (type != Proto::UnknownCreature);
     // [ANGULO-A] marca d'agua para a rede final la embaixo: se sairmos com
     // creature == nullptr sem que nenhum dos tres motivos conhecidos tenha
@@ -11568,7 +11563,9 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
             uint id = msg->getU32();
             NDBG("      Outdated: id=" << id << " unread=" << msg->getUnreadSize());
             creature = sdCriaturaPorId(id);
-            if (!creature) {
+            if (creature) {
+                rubinotCt1 = creature->getType();
+            } else {
                 // [ANGULO-A] motivo 1 de retorno NULO: marcador 0x62 (known) e a
                 // criatura nao esta em m_knownCreatures. Os bytes do registro SAO
                 // consumidos abaixo (o bloco comum roda de qualquer jeito), entao
@@ -11607,14 +11604,20 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
                 // O 0x62 nao manda creatureType (o servidor supoe que o client ja
                 // sabe), entao escolho a subclasse pela faixa do id -- a mesma
                 // regra que o proprio parser usa como fallback para protocolo <910.
-                if (id >= Proto::PlayerStartId && id < Proto::PlayerEndId)
+                if (id >= Proto::PlayerStartId && id < Proto::PlayerEndId) {
                     creature = PlayerPtr(new Player);
-                else if (id >= Proto::MonsterStartId && id < Proto::MonsterEndId)
+                    rubinotCt1 = Proto::CreatureTypePlayer;
+                } else if (id >= Proto::MonsterStartId && id < Proto::MonsterEndId) {
                     creature = MonsterPtr(new Monster);
-                else
+                    rubinotCt1 = Proto::CreatureTypeMonster;
+                } else {
                     creature = NpcPtr(new Npc);
+                    rubinotCt1 = Proto::CreatureTypeNpc;
+                }
                 creature->setId(id);
                 creature->setName("");
+                creature->setType(rubinotCt1);
+                rubinotKnownFixCreated = true;
                 g_map.addCreature(creature);
                 static int s_kfix = 0;
                 if (++s_kfix <= 30 || (s_kfix % 200) == 0)
@@ -11680,20 +11683,30 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
                 else
                     creatureType = Proto::CreatureTypeNpc;
             }
+            if (rubinot) {
+                // Espelho 1:1 de rubinot_dx.exe (0x1405814f6..0x1405815e4):
+                // tipo 5 cai na faixa de id; tipo 3 (summon) le u32 masterId.
+                if (creatureType == 5) {
+                    if (id >= Proto::PlayerStartId && id < Proto::PlayerEndId)
+                        creatureType = Proto::CreatureTypePlayer;
+                    else if (id >= Proto::MonsterStartId && id < Proto::MonsterEndId)
+                        creatureType = Proto::CreatureTypeMonster;
+                    else
+                        creatureType = Proto::CreatureTypeNpc;
+                }
+                if (creatureType == Proto::CreatureTypeSummonOwn) {
+                    const uint32 masterId = msg->getU32();
+                    if (masterId != m_localPlayer->getId()) {
+                        CreaturePtr master = sdCriaturaPorId(masterId);
+                        if (master)
+                            creatureType = (master->getType() == Proto::CreatureTypeMonster)
+                                         ? Proto::CreatureTypeMonster : Proto::CreatureTypeSummonOther;
+                    }
+                }
+                rubinotCt1 = creatureType;
+            }
             ct1Dbg = creatureType;   // ANGULO D
             idDbg = id;              // ANGULO D
-
-            // O master do summon (ct=3) era lido DUAS VEZES no mesmo registro:
-            // aqui e de novo depois do segundo byte de creatureType. No maximo
-            // uma pode estar certa; com as duas, o primeiro summon no campo de
-            // visao come 4 bytes a mais e desanda o stream inteiro. Mantida a
-            // segunda (espelha o segundo creatureType, que este servidor
-            // comprovadamente duplica). Nao ha summon em nenhuma captura ainda,
-            // entao fica o aviso para conferir quando aparecer um.
-            if (creatureType == Proto::CreatureTypeSummonOwn)
-                g_logger.warning(stdext::format(
-                    "[CRE] summon (ct=3) recebido -- leitura do master nao validada contra captura, "
-                    "conferir alinhamento aqui se o mapa desandar (readPos=%d)", (int)msg->getReadPos()));
 
             std::string name = g_game.formatCreatureName(msg->getString());
 
@@ -11811,22 +11824,17 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
         // e comia 7 KB de lixo. O que separa player de monstro e SO a cauda
         // (player-skip3, gateado por isPlayer mais abaixo), nao este campo.
         if (rubinot) {
-            // [DIR-FIX] A DIRECAO REAL ESTA AQUI, nao no byte lido acima.
-            //
-            // Medido com [DIR-DBG] em 161 registros: o byte que o parser tratava
-            // como direction veio 0 em TODOS (por isso toda criatura aparecia
-            // virada para o norte ao chegar numa area ou logar), enquanto o
-            // segundo byte deste par "ff XX" variava entre 0,1,2,3 -- exatamente
-            // a faixa de Otc::Direction. Amostras: "ff 02", "ff 03", "ff 00",
-            // "ff 01". O primeiro byte do par e o marcador fixo 0xff.
-            const uint8 marcador = msg->getU8();
+            // Espelho 1:1 de rubinot_dx.exe (0x140581b17..0x140581b37):
+            // byte 1 (ja lido acima como `direction`) = flagA,
+            // byte 2 = colorIdx (<0xd8 cor, 0xff sem cor), byte 3 = direcao real.
+            msg->getU8();
             const uint8 dirReal = msg->getU8();
-            if (marcador == 0xff && dirReal <= Otc::West)
+            if (dirReal <= Otc::West)
                 direction = (Otc::Direction)dirReal;
         }
         NDBG("      before outfit: dir=" << (int)direction << " unread=" << msg->getUnreadSize());
         Outfit outfit = getOutfit(msg);
-        if (rubinot) msg->skipBytes(3);                    // sempre 00 00 00
+        if (rubinot) msg->skipBytes(3);                    // cauda do getOutfit no RubinOT: u8 + u16 (0x140584cac)
         NDBG("      after outfit unread=" << msg->getUnreadSize());
 
         Light light;
@@ -11835,31 +11843,101 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
 
         int speed = msg->getU16();
         NDBG("      after light/speed: speed=" << speed << " unread=" << msg->getUnreadSize());
-        // RubinOT: o byte logo depois do speed NAO e um u8 fixo -- e a CONTAGEM
-        // de creature icons (Tibia 12.81+), seguida de N registros de 4 bytes
-        //   [u8 icon][u8 category][u16 count]
-        // Medido por fechamento em 438 registros de criatura de 0x6A das
-        // capturas vivas (C:/dev/wire_s2c.bin redecifrado): 427 vem com
-        // count=0 (1 byte, identico ao comportamento antigo) e 11 com count=1
-        // (5 bytes). Nesses 11 o parser antigo terminava 4 bytes cedo, lia o
-        // trailingName no lugar errado e derrubava a mensagem inteira.
-        // Amostra: 'Legan' (sess_live/1.2.3.19_7192_46/msg_00065.bin) tem
-        // count=1 + [02 01 00 00]; 'Slim Shady Sensei' tem [02 01 08 00].
         if (rubinot) {
+            // [RUBINOT-2026-12-21] Layout 1:1 do binario rubinot_dx.exe (0x140581b86..0x14058210c):
+            //  1) icons1: u8 n1 + n1 * (u8 icon + u8 category + u16 count)
             const int iconCount = msg->getU8();
-            msg->skipBytes(4 * iconCount);
-        } else if (g_game.getFeature(Otc::GameTibia12Protocol) && g_game.getProtocolVersion() >= 1240) {
+            if (iconCount > 0)
+                msg->skipBytes(4 * iconCount);
+
+            //  2) icons2 (std::set<u8>, 0x140581ca1): u8 n2 + n2 * u8
+            //     (antes consumiamos apenas 1 byte fixo apos shield; qualquer player com
+            //      n2 >= 1 deslocava o stream, lia lixo como icone e fazia o trailingName
+            //      antigo engolir ~270 bytes do mapa como se fossem o nome da criatura).
+            const int setCount = msg->getU8();
+            if (setCount > 0)
+                msg->skipBytes(setCount);
+
+            //  3) Glow de monstro/NPC (fiendish/influenced, 0x140581da8..0x140581eb3)
+            if (rubinotCt1 != Proto::CreatureTypePlayer && rubinotCt1 != 5 &&
+                creature && (rubinotKnownFixCreated || !creature->getName().empty())) {
+                if (msg->getU8() == 1)
+                    msg->getU8();
+            }
+
+            //  4) skull, shield, emblem (0x61) (0x140581eb6..0x140581ef4)
+            int skull = msg->getU8();
+            int shield = msg->getU8();
+            int8 emblem = -1;
+            if (!known)
+                emblem = (int8)msg->getU8();
+
+            //  5) creatureType2 + summon masterId / player vocation (0x140581f17..0x140581fea)
+            int8 creatureType = (int8)msg->getU8();
+            if (creatureType == Proto::CreatureTypeSummonOwn) {
+                const uint32 masterId = msg->getU32();
+                if (masterId != m_localPlayer->getId()) {
+                    CreaturePtr master = sdCriaturaPorId(masterId);
+                    if (master)
+                        creatureType = (master->getType() == Proto::CreatureTypeMonster)
+                                     ? Proto::CreatureTypeMonster : Proto::CreatureTypeSummonOther;
+                }
+            }
+            if (creatureType == Proto::CreatureTypePlayer)
+                msg->getU8(); // vocation id (0x140581fd5)
+
+            //  6) icon, mark, inspection (1B, GameTibia12Protocol), unpass (0x140582000..0x14058209c)
+            int8 icon = (int8)msg->getU8();
+            uint8 mark = msg->getU8();
+            msg->getU8(); // inspection (0x14058202e)
+            if (creature) {
+                if (mark == 0xff)
+                    creature->hideStaticSquare();
+                else
+                    creature->showStaticSquare(Color::from8bit(mark));
+            }
+            bool unpass = msg->getU8();
+
+            //  7) Cauda condicional de player (2 ou 3 bytes, 0x1405820a8..0x1405820f5)
+            bool hideName = false;
+            if (creatureType == Proto::CreatureTypePlayer) {
+                const uint8 pk = msg->peekU8();
+                if (pk <= 6 || pk == 0xfe)
+                    msg->getU8();
+                msg->getU8(); // [rsp+0x43]
+                hideName = (msg->getU8() == 1);
+            }
+
+            //  8) Cauda fixa final (3 bytes: u8 + u16, NAO e getString!, 0x1405820f8..0x140582107)
+            msg->getU8();
+            msg->getU16();
+
+            if (creature) {
+                if (hideName) {
+                    creature->setName("");
+                    healthPercent = 0;
+                }
+                creature->setHealthPercent(healthPercent);
+                creature->setDirection(direction);
+                creature->setOutfit(outfit);
+                creature->setSpeed(speed);
+                creature->setSkull(skull);
+                creature->setShield(shield);
+                creature->setPassable(!unpass);
+                creature->setLight(light);
+                if (emblem != -1)
+                    creature->setEmblem(emblem);
+                creature->setType(creatureType);
+                creature->setIcon(icon);
+                if (creature == m_localPlayer && !m_localPlayer->isKnown())
+                    m_localPlayer->setKnown(true);
+            }
+        } else {
+        if (g_game.getFeature(Otc::GameTibia12Protocol) && g_game.getProtocolVersion() >= 1240) {
             msg->getU8();
         }
         int skull = msg->getU8();
         int shield = msg->getU8();
-        // [RUBINOT-2026-12] Novo u8 entre shield e emblem (presente em 0x61 e 0x62,
-        // valores medidos 0x00 / 0x0b). Sem consumir este byte, o registro de
-        // criatura ficava 1B atrasado: emblem caia em creatureType, mark=0xff e
-        // vocation=0x0c..0x0f desalinhavam e o 0x4B abortava no primeiro player
-        // com "invalid thing id (0)" deixando 2/3 do mapa preto.
-        if (rubinot)
-            msg->getU8();
 
         // emblem is sent only when the creature is not known
         int8 emblem = -1;
@@ -11871,10 +11949,6 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
         if (g_game.getFeature(Otc::GameCreatureEmblems) && !known)
             emblem = msg->getU8();
 
-        // (Nao ha byte extra aqui: o registro ja fecha em 37 bytes para player e
-        //  33 para npc, contando o u8 que o ramo GameTibia12Protocol/>=1240 le
-        //  logo apos o speed. Medido por fechamento dos 8 andares em 252 tiles.)
-
         if (g_game.getFeature(Otc::GameThingMarks)) {
             creatureType = msg->getU8();
             if (g_game.getFeature(Otc::GameTibia12Protocol)) {
@@ -11885,67 +11959,8 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
             }
         }
 
-        // MIRACLE 7.4 FIX: getCreature's decompile (FUN_005927f0) reads a
-        // creature-icon u8 gated on bit 0x400000 of word DAT_00e4833c — set on
-        // Miracle. Without it every creature record under-reads 1 byte.
         if (g_game.getFeature(Otc::GameCreatureIcons) || g_game.getFeature(Otc::GameMiracleLoginLayout)) {
             icon = msg->getU8();
-
-            // [FORGE] REVERTIDO EM 06/08 14:1x -- o "+u8 categoria +u16 contagem" era
-            // ERRADO para este servidor. Prova no log da sessao 13:57:
-            //   [FORGE] #2 icone=1 categoria=255 contagem=261   <- lixo
-            //   [REGISTRO] npc 'Iskan' bytes=238                <- 0x62 tem ~54
-            //   [MAPDESC] EOF/desync ... invalid id 1711103     <- mensagem desalinhada
-            // O boosted deste servidor manda o icone como UM u8, sem cauda.
-            // Ler 3 bytes a mais desalinhava a fileira de mapa inteira em que o
-            // boosted chegava -- FABRICANDO criaturas congeladas. Fica so o log.
-            if (icon != 0 && g_game.getFeature(Otc::GameRubinotProtocol)) {
-                static int s_forge = 0;
-                if (++s_forge <= 40 || (s_forge % 100) == 0)
-                    g_logger.error(stdext::format(
-                        "[FORGE] #%d criatura com icone=%d (sem bytes extras)", s_forge, icon));
-            }
-
-            // [SUMMON-MESTRE] (06/09/2026) A CAUSA DA FAIXA PRETA, provada byte a
-            // byte no pacote 0x4B de 19:49:24 (log da VPS, linha 49148) contra o
-            // .dat que esta em producao.
-            //
-            // Este byte -- que o codigo chama de "icon" -- e o TIPO REAL da
-            // criatura. O u8 lido logo acima como creatureType vem 0 em TODO
-            // registro medido (o [REGISTRO] do log diz "creatureType=0 (player)"
-            // ate para 'Polar Bear' e 'Winter Wolf'); o tipo de verdade e este
-            // aqui: 1 monstro (84x no log), 2 npc (3x), 0 jogador, e 3 = SUMMON.
-            // Quando ele e 3, o servidor manda em seguida o u32 com o id do DONO
-            // -- exatamente como o Canary faz em AddCreature:
-            //     msg.addByte(creatureType);
-            //     if (creatureType == CREATURETYPE_SUMMON_PLAYER)
-            //         msg.add<uint32_t>(master->getID());
-            //
-            // Esses 4 bytes nunca eram consumidos aqui: a leitura existe no
-            // ramo padrao (logo acima, junto do creatureType), mas gateada em
-            // GameTibia12Protocol, que esta DESLIGADA neste servidor. Enquanto
-            // ninguem tinha summon, nao aparecia. Bastou o Sorcerer Familiar
-            // entrar no campo de visao para o mapa morrer.
-            //
-            // O estrago medido, no registro do 'Sorcerer Familiar' (dono
-            // 'Mulf On Rubinot', id 0x100c9105, que estava no mesmo tile):
-            //   - o stream fica 4 bytes atrasado;
-            //   - o u16 do nome final e lido em cima de "ff 00" = 255;
-            //   - 255 bytes de mapa sao engolidos como se fossem o nome;
-            //   - o proximo id de item cai em 0x00612f00 (6369024, invalido) --
-            //     que e EXATAMENTE o id que o log de producao reportou.
-            // Reproduzido fora do jogo: sem estes 4 bytes o parse morre no
-            // offset 3009 (o mesmo da producao); com eles, o andar segue limpo,
-            // tile a tile, ate o fim do trecho capturado.
-            if (icon == Proto::CreatureTypeSummonOwn &&
-                g_game.getFeature(Otc::GameRubinotProtocol)) {
-                const uint32 mestre = msg->getU32();
-                static int s_sm = 0;
-                if (++s_sm <= 20 || (s_sm % 100) == 0)
-                    g_logger.error(stdext::format(
-                        "[SUMMON-MESTRE] #%d summon de %u -- 4 bytes do dono consumidos",
-                        s_sm, (unsigned)mestre));
-            }
         }
 
         if (g_game.getFeature(Otc::GameThingMarks)) {
@@ -11963,102 +11978,12 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
             }
         }
 
-        // RubinOT: tres bytes so para player, antes do unpass (tamanho provado
-        // por fechamento; semantica nao identificada).
-        // [FORK-FIX 20/08] Gatear pelo OBJETO (creature->isPlayer()), NAO pelo
-        // creatureType do GameThingMarks: esse ultimo vem 0 (=Player) tambem em
-        // MONSTRO (medido no Penguin), o que disparava estes 3 bytes num monstro
-        // e o desalinhava por 3. O vocation logo acima fica no ct do stream de
-        // proposito -- la o byte existe para os dois (sao 1 byte, mantem o
-        // alinhamento); aqui os 3 bytes sao mesmo so de player.
-        if (rubinot && creature && creature->isPlayer())
-            msg->skipBytes(3);
-
-        // MIRACLE 7.4 FIX: getCreature's decompile (FUN_005927f0) reads the
-        // unpass/walkthrough u8 when `clientVersion >= 800` — NOT >= 854.
-        // The previous gate (>=854) skipped it on Miracle (v800), under-reading
-        // every creature record by 1 byte and desyncing the whole floor.
         if (g_game.getProtocolVersion() >= 854 || g_game.getFeature(Otc::GameCreatureWalkthrough)
             || g_game.getFeature(Otc::GameMiracleLoginLayout))
             unpass = msg->getU8();
 
-        // Miracle 7.4 delta (FUN_005927f0 common block tail): one extra flag
-        // byte, then the creature name as a string at the very END. The name
-        // is the only string in the record — there is no advertisement field.
         msg->getU8(); // walkThrough / unused flag
         std::string trailingName = g_game.formatCreatureName(msg->getString());
-
-        // ---------------- ANGULO D: diagnostico de tipo/vida/outfit ------------
-        // Tres perguntas, uma linha de log cada, todas com teto para nao afogar
-        // o WASM. Sao SO medicao -- nenhuma decisao de parse depende disto.
-        //  [D-tipo]  ct1 (que escolheu a classe) != ct2 (que vai para m_type),
-        //            ou a classe C++ nao bate com a faixa de id do servidor.
-        //            Monstro instanciado como Npc => sem barra de vida.
-        //  [D-hp0]   registro de criatura chegando com vida 0 (o
-        //            drawInformation devolve cedo e some com barra E nome).
-        //  [D-inv]   outfit invisivel (lookType==0 e lookTypeEx==0): setOutfit
-        //            descarta (isValidDatId(0) e falso) e m_outfit fica com o
-        //            DEFAULT do construtor -- Outfit() usa categoria Creature e
-        //            id 128 (outfit.cpp:36-42). Ou seja o efeito NAO e "sem
-        //            sprite": a criatura e desenhada como um cidadao. Isto e o
-        //            CONTRARIO do sintoma relatado, entao serve so para medir
-        //            quantas criaturas invisiveis o servidor manda.
-        {
-            static int s_dtipo = 0, s_dhp0 = 0, s_dinv = 0;
-            const uint cid = idDbg ? idDbg : (creature ? creature->getId() : 0);
-            const char* cls = !creature ? "null"
-                            : creature->isLocalPlayer() ? "LocalPlayer"
-                            : creature->isPlayer() ? "Player"
-                            : creature->isMonster() ? "Monster"
-                            : creature->isNpc() ? "Npc" : "Creature";
-            const bool idFaixaMonstro = (cid >= Proto::MonsterStartId && cid < Proto::MonsterEndId);
-            const bool classeNpc = (creature && creature->isNpc());
-            if (s_dtipo < 60 && ((ct1Dbg != -1 && creatureType != -1 && ct1Dbg != (int)creatureType)
-                                 || (classeNpc && idFaixaMonstro))) {
-                s_dtipo++;
-                g_logger.info(stdext::format(
-                    "[D-tipo] '%s' id=%u marcador=0x%02x ct1=%d ct2=%d classe=%s idFaixaMonstro=%d"
-                    " -> Npc esconde a barra de vida (GameHideNpcNames)",
-                    (trailingName.empty() ? (creature ? creature->getName() : std::string("?")) : trailingName),
-                    (unsigned)cid, type, ct1Dbg, (int)creatureType, cls, (int)idFaixaMonstro));
-            }
-            if (s_dhp0 < 60 && healthPercent == 0) {
-                s_dhp0++;
-                g_logger.info(stdext::format(
-                    "[D-hp0] registro com vida 0: '%s' id=%u marcador=0x%02x classe=%s lookType=%d",
-                    (trailingName.empty() ? (creature ? creature->getName() : std::string("?")) : trailingName),
-                    (unsigned)cid, type, cls, (int)outfit.getId()));
-            }
-            if (s_dinv < 60 && outfit.getCategory() != ThingCategoryCreature && outfit.getAuxId() == 0) {
-                s_dinv++;
-                g_logger.info(stdext::format(
-                    "[D-inv] outfit invisivel (lookType=0/lookTypeEx=0 -> desenha o outfit 128): '%s' id=%u classe=%s hp=%d",
-                    (trailingName.empty() ? (creature ? creature->getName() : std::string("?")) : trailingName),
-                    (unsigned)cid, cls, healthPercent));
-            }
-        }
-        // ----------------------------------------------------------------------
-
-        if (g_game.getFeature(Otc::GameRubinotProtocol)) {
-            static int s_regN[8] = {0};
-            const int t = (creatureType >= 0 && creatureType < 8) ? creatureType : 7;
-            if (++s_regN[t] <= 6) {
-                const int fim = (int)(msg->getReadPos() - msg->getHeaderPos());
-                const std::string buf = msg->getBuffer();
-                std::string hx;
-                const int ini = std::max(0, s_regInicio - 4);
-                for (int i = ini; i < fim && i < (int)buf.size() && hx.size() < 300; ++i)
-                    hx += stdext::format("%02x ", (uint8)(unsigned char)buf[i]);
-                g_logger.error(stdext::format(
-                    "[REGISTRO] #%d creatureType=%d (%s) marcador=0x%02x bytes=%d dir=%d hp=%d nome='%s' | %s",
-                    s_regN[t], creatureType,
-                    creatureType == 0 ? "player" : creatureType == 1 ? "MONSTRO" :
-                    creatureType == 2 ? "npc" : creatureType == 3 ? "SUMMON" : "outro",
-                    (int)type, fim - s_regInicio, (int)direction, healthPercent,
-                    (trailingName.empty() ? (creature ? creature->getName() : std::string("?")) : trailingName).c_str(),
-                    hx.c_str()));
-            }
-        }
 
         if (creature) {
             creature->setHealthPercent(healthPercent);
@@ -12086,6 +12011,7 @@ CreaturePtr ProtocolGame::getCreature(const InputMessagePtr& msg, int type)
 
             if (creature == m_localPlayer && !m_localPlayer->isKnown())
                 m_localPlayer->setKnown(true);
+        }
         }
     } else if (type == Proto::Creature) {
         uint id = msg->getU32();
@@ -12229,11 +12155,11 @@ int ProtocolGame::sdExtrasPeloDat(const InputMessagePtr& msg, const ThingTypePtr
             else if (a == 9) { msg->getU32(); msg->getU32(); }
             uint8 b = msg->getU8(); if (b == 1) msg->getU8();
             uint8 c = msg->getU8(); if (c == 1) msg->getU32();
+            if (tt->getId() == 66642) msg->getU8();
         } else if (tt->hasAttr((ThingAttr)46)) {
             msg->getU8();
-        }
-        if (tt->hasAttr((ThingAttr)47) || tt->hasAttr((ThingAttr)48) ||
-            tt->hasAttr((ThingAttr)49) || tt->hasAttr((ThingAttr)50)) {
+        } else if (tt->hasAttr((ThingAttr)47) || tt->hasAttr((ThingAttr)48) ||
+                   tt->hasAttr((ThingAttr)49) || tt->hasAttr((ThingAttr)50)) {
             msg->getU32(); msg->getU8();
         }
         if (tt->hasAttr((ThingAttr)44)) {
@@ -12249,7 +12175,7 @@ int ProtocolGame::sdExtrasPeloDat(const InputMessagePtr& msg, const ThingTypePtr
             }
             if (g_game.getFeature(Otc::GamePlayerMounts) || g_game.getFeature(Otc::GameMiracleLoginLayout)) {
                 const int mount = msg->getU16();
-                if (g_game.getFeature(Otc::GameRubinotProtocol) && mount != 0 && g_things.isValidDatId(mount, ThingCategoryCreature))
+                if (g_game.getFeature(Otc::GameRubinotProtocol) && mount != 0)
                     msg->skipBytes(4);
             }
             if (g_game.getFeature(Otc::GameWingsAndAura)) { msg->getU16(); msg->getU16(); }
@@ -12473,16 +12399,11 @@ ItemPtr ProtocolGame::getItem(const InputMessagePtr& msg, int id, bool hasDescri
             else if (a == 9) { msg->getU32(); msg->getU32(); }
             uint8 b = msg->getU8(); if (b == 1) msg->getU8();
             uint8 c = msg->getU8(); if (c == 1) msg->getU32();
+            if (id == 66642) msg->getU8();           // rubinot_dx.exe 0x1405831e1 (0x10452)
         } else if (tt->hasAttr((ThingAttr)46)) {
             msg->getU8();                            // tier / upgrade classification
-        }
-        // Atributos 47/48/49/50 = tier / upgrade classification: u32 + u8.
-        // Indice do atributo no binario = (offset - 0x38)/0x40; o bloco fica em
-        // FUN_14055c350 (0xbf8/0xc38/0xc78/0xcb8), gated em clientVersion >= 1290.
-        // Sem isso o item 9019 (attr 50) comia 5 bytes a menos e derrubava o
-        // andar inteiro -- so aparece no subterraneo, por isso passou batido.
-        if (tt->hasAttr((ThingAttr)47) || tt->hasAttr((ThingAttr)48) ||
-            tt->hasAttr((ThingAttr)49) || tt->hasAttr((ThingAttr)50)) {
+        } else if (tt->hasAttr((ThingAttr)47) || tt->hasAttr((ThingAttr)48) ||
+                   tt->hasAttr((ThingAttr)49) || tt->hasAttr((ThingAttr)50)) {
             msg->getU32();
             msg->getU8();
         }
